@@ -68689,14 +68689,44 @@ async function fetchMailboxMatches(client, path3, criteria, page, colorIndex) {
   }
 }
 async function run(args, listMode, deps) {
+  const scoped = { ...deps, account: deps.account ?? args.account };
+  try {
+    return await runOnClient(args, listMode, scoped);
+  } catch (error63) {
+    if (!(error63 instanceof ImapCallStopped)) throw error63;
+    const where = args.mailbox ?? (listMode ? "INBOX" : "*");
+    const timedOutMailboxes = [where];
+    const label = scoped.config?.accountLabel ?? scoped.account ?? "default";
+    return {
+      text: `No messages ${listMode ? "listed" : "matched"} via IMAP (account ${label}): the IMAP server did not answer before the call stopped.` + stoppedNote(timedOutMailboxes, deps.signal),
+      messages: [],
+      count: 0,
+      partial: true,
+      failedMailboxes: [],
+      failedMailboxReasons: {},
+      omittedMessages: [],
+      timedOutMailboxes,
+      stoppedBy: stoppedByDeadline(deps.signal) ? "deadline" : "cancelled"
+    };
+  }
+}
+async function stepOrStop(work, client, cfg, deps) {
+  const outcome = await raceStop(work, deps.signal);
+  if (outcome === STOPPED) {
+    abandonClient(client, cfg, deps);
+    throw new ImapCallStopped();
+  }
+  return outcome;
+}
+async function runOnClient(args, listMode, deps) {
   return useClient(
-    { ...deps, account: deps.account ?? args.account },
+    deps,
     async (client, cfg) => {
       const unscopedSearch = !listMode && !args.mailbox;
       let paths;
       let allMailboxCount = 0;
       if (unscopedSearch) {
-        const listed = await client.list();
+        const listed = await stepOrStop(client.list(), client, cfg, deps);
         const selectable = listed.filter((mailbox) => !hasMailboxFlag(mailbox, "\\Noselect"));
         const allMailbox = selectable.find(
           (mailbox) => mailbox.specialUse?.toLowerCase() === "\\all"
@@ -68707,7 +68737,14 @@ async function run(args, listMode, deps) {
           throw new Error(`No selectable IMAP mailboxes found for account ${cfg.accountLabel}.`);
         }
       } else {
-        paths = [await resolveMailboxPath(client, args.mailbox, listMode ? "list" : "search")];
+        paths = [
+          await stepOrStop(
+            resolveMailboxPath(client, args.mailbox, listMode ? "list" : "search"),
+            client,
+            cfg,
+            deps
+          )
+        ];
       }
       const limit = args.limit ?? 50;
       const offset = args.offset ?? 0;
@@ -68985,30 +69022,58 @@ function scheduleIdleClose(key) {
   e.idle = setTimeout(() => void dropPool(key), ms);
   e.idle.unref?.();
 }
-async function acquirePooled(cfg) {
+function forgetPooled(key, client) {
+  const entry = pools.get(key);
+  if (entry && entry.client === client) {
+    if (entry.idle) clearTimeout(entry.idle);
+    pools.delete(key);
+  }
+  try {
+    client.close?.();
+  } catch {
+  }
+}
+async function acquirePooled(cfg, signal) {
+  if (signal?.aborted) throw new ImapCallStopped();
   const key = poolKey(cfg);
   const existing = pools.get(key);
   if (existing) {
     if (existing.idle) clearTimeout(existing.idle);
+    let alive;
     try {
-      await existing.client.noop();
-      return existing.client;
+      alive = await raceStop(existing.client.noop(), signal);
     } catch {
       await dropPool(key);
     }
+    if (alive === STOPPED) {
+      forgetPooled(key, existing.client);
+      throw new ImapCallStopped();
+    }
+    if (pools.get(key) === existing) return existing.client;
   }
   const inFlight = connecting.get(key);
   if (inFlight) return inFlight;
+  const self = {};
   const p = (async () => {
-    const client = await poolConnect(cfg);
+    const client = await (signal ? poolConnect(cfg, signal) : poolConnect(cfg));
+    if (connecting.get(key) !== self.p) {
+      client.close?.();
+      throw new ImapCallStopped();
+    }
     pools.set(key, { client });
     return client;
   })();
+  self.p = p;
   connecting.set(key, p);
+  const onStop = () => {
+    if (connecting.get(key) === p) connecting.delete(key);
+  };
+  signal?.addEventListener("abort", onStop, { once: true });
   try {
     return await p;
   } finally {
-    connecting.delete(key);
+    signal?.removeEventListener("abort", onStop);
+    if (connecting.get(key) === p) connecting.delete(key);
   }
 }
 async function imapHealthCheck(deps = {}) {
@@ -69044,8 +69109,9 @@ async function __resetPool() {
 }
 async function useClient(deps, fn, retryOnDrop = false) {
   const cfg = deps.config ?? resolveImapConfig(process.env, deps.account);
+  const signal = deps.signal;
   if (deps.connect) {
-    const client = await deps.connect(cfg);
+    const client = await (signal ? deps.connect(cfg, signal) : deps.connect(cfg));
     try {
       return await fn(client, cfg);
     } finally {
@@ -69054,15 +69120,21 @@ async function useClient(deps, fn, retryOnDrop = false) {
     }
   }
   const key = poolKey(cfg);
+  const acquire = async () => {
+    const got = await raceStop(acquirePooled(cfg, signal), signal);
+    if (got === STOPPED) throw new ImapCallStopped();
+    return got;
+  };
   try {
-    const client = await acquirePooled(cfg);
+    const client = await acquire();
     const r = await fn(client, cfg);
     scheduleIdleClose(key);
     return r;
   } catch (e) {
+    if (e instanceof ImapCallStopped || signal?.aborted) throw e;
     await dropPool(key);
     if (retryOnDrop) {
-      const client = await acquirePooled(cfg);
+      const client = await acquire();
       try {
         const r = await fn(client, cfg);
         scheduleIdleClose(key);
@@ -70378,7 +70450,7 @@ async function imapThread(id, deps = {}, limit = 50) {
     true
   );
 }
-var import_imapflow, IMAP_ENV, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
+var import_imapflow, IMAP_ENV, ImapCallStopped, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
 var init_imapClient = __esm({
   "src/services/imapClient.ts"() {
     "use strict";
@@ -70407,7 +70479,14 @@ var init_imapClient = __esm({
       // [{"account":"Work","user":"me@co.com","host":"imap.co.com","keychainService":"imap.co.com"}]
       accounts: "APPLE_MAIL_MCP_IMAP_ACCOUNTS"
     };
-    defaultConnect = async (cfg) => {
+    ImapCallStopped = class extends Error {
+      constructor() {
+        super("IMAP call stopped before it reached the mailbox");
+        this.name = "ImapCallStopped";
+      }
+    };
+    defaultConnect = async (cfg, signal) => {
+      if (signal?.aborted) throw new ImapCallStopped();
       let lastCommandError;
       const keepErr = (entry) => {
         if (entry && typeof entry === "object" && "err" in entry) {
@@ -70428,9 +70507,12 @@ var init_imapClient = __esm({
       });
       client.on("error", () => {
       });
+      const onAbort = () => client.close();
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         await client.connect();
       } catch (error63) {
+        if (signal?.aborted) throw new ImapCallStopped();
         if (!cfg.secure && !cfg.allowPlaintext) {
           const detail = error63 instanceof Error ? error63.message : String(error63);
           throw new Error(
@@ -70438,6 +70520,8 @@ var init_imapClient = __esm({
           );
         }
         throw error63;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
       }
       return client;
     };
@@ -112210,7 +112294,7 @@ ${list}${coverageBlock}`,
 registerTool(
   "list-messages",
   {
-    description: "Use when: browsing a mailbox's recent messages (optionally filtered by sender or unread-only) with pagination via limit/offset, and you need their ids.\nReturns: messages with id, date, subject, sender, mailbox and account (each text line names its mailbox and account when the results can come from more than one), and flagColor when flagged with an explicit color (plus partial-coverage diagnostics when some mailboxes were skipped).\nDo not use when: you have specific search criteria like subject/date/flags/flag color (use search-messages, which also supports filtering by flagColor) or already have an id and want the body (use get-message).\nLike search-messages, use this to obtain the ids that read/mark/delete/move and batch tools require.",
+    description: "Use when: browsing a mailbox's recent messages (optionally filtered by sender or unread-only) with pagination via limit/offset, and you need their ids.\nReturns: messages with id, date, subject, sender, mailbox and account (each text line names its mailbox and account when the results can come from more than one), and flagColor when flagged with an explicit color (plus partial-coverage diagnostics when some mailboxes were skipped). An IMAP listing stops at its deadline (APPLE_MAIL_MCP_SEARCH_DEADLINE_MS, default 45s) or when the request is cancelled, returning partial: true and timedOutMailboxes instead of holding later calls behind it.\nDo not use when: you have specific search criteria like subject/date/flags/flag color (use search-messages, which also supports filtering by flagColor) or already have an id and want the body (use get-message).\nLike search-messages, use this to obtain the ids that read/mark/delete/move and batch tools require.",
     inputSchema: {
       mailbox: external_exports.string().optional().describe("Mailbox to list messages from. Omit to list from all mailboxes."),
       account: external_exports.string().optional().describe("Account to list messages from"),
@@ -112223,27 +112307,39 @@ registerTool(
   },
   withErrorHandling(async ({ mailbox, account, limit = 50, offset = 0, from, unreadOnly }) => {
     if (shouldUseImap(account)) {
-      if (account !== void 0) {
-        const r = await imapListMessages({ mailbox, account, limit, offset, from, unreadOnly });
-        return successResponse(r.text, {
-          messages: r.messages,
-          count: r.count,
-          partial: r.partial,
-          failedMailboxes: r.failedMailboxes,
-          failedMailboxReasons: r.failedMailboxReasons,
-          omittedMessages: r.omittedMessages
+      const stop = createCallStop(currentCallTiming(), searchDeadlineMs());
+      const signal = stop.signal;
+      try {
+        if (account !== void 0) {
+          const r = await imapListMessages(
+            { mailbox, account, limit, offset, from, unreadOnly },
+            { signal }
+          );
+          return successResponse(r.text, {
+            messages: r.messages,
+            count: r.count,
+            partial: r.partial,
+            failedMailboxes: r.failedMailboxes,
+            failedMailboxReasons: r.failedMailboxReasons,
+            omittedMessages: r.omittedMessages,
+            ...r.timedOutMailboxes?.length ? { timedOutMailboxes: r.timedOutMailboxes, stoppedBy: r.stoppedBy } : {}
+          });
+        }
+        const fan = await fanOutImapMessages({ mailbox, limit, offset, from, unreadOnly }, "list", {
+          signal
         });
+        const { appleScriptOnly, listFailure } = appleScriptOnlyAccounts(resolveImapConfigs());
+        const apple = withAccountListFailure(
+          appleScanForAccounts(
+            appleScriptOnly,
+            (acctName) => mailManager.listMessagesWithDiagnostics(mailbox, acctName, limit, from, offset)
+          ),
+          listFailure
+        );
+        return mergedMessageResponse(fan, apple, limit, "listed", signal);
+      } finally {
+        stop.dispose();
       }
-      const fan = await fanOutImapMessages({ mailbox, limit, offset, from, unreadOnly }, "list");
-      const { appleScriptOnly, listFailure } = appleScriptOnlyAccounts(resolveImapConfigs());
-      const apple = withAccountListFailure(
-        appleScanForAccounts(
-          appleScriptOnly,
-          (acctName) => mailManager.listMessagesWithDiagnostics(mailbox, acctName, limit, from, offset)
-        ),
-        listFailure
-      );
-      return mergedMessageResponse(fan, apple, limit, "listed");
     }
     const { messages, diagnostics } = mailManager.listMessagesWithDiagnostics(
       mailbox,

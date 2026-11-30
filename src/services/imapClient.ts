@@ -287,7 +287,24 @@ export function decodeImapId(id: string): { account: string; path: string; uid: 
   }
 }
 
-export type ImapConnect = (cfg: ImapConfig) => Promise<ImapClientLike>;
+/**
+ * Open an IMAP connection. `signal`, when given, aborts a connect still in
+ * flight (the socket is closed, so a stalled TCP/TLS handshake or a greeting
+ * that never arrives cannot outlive the call that asked for it).
+ */
+export type ImapConnect = (cfg: ImapConfig, signal?: AbortSignal) => Promise<ImapClientLike>;
+
+/**
+ * Thrown inside the pooled-connection plumbing when the call's stop signal
+ * fires before a connection was acquired or a mailbox resolved. `run()` turns
+ * it into a partial result naming the mailbox it never reached.
+ */
+class ImapCallStopped extends Error {
+  constructor() {
+    super("IMAP call stopped before it reached the mailbox");
+    this.name = "ImapCallStopped";
+  }
+}
 
 /**
  * Dependencies threaded through every IMAP op. `account` selects which
@@ -611,7 +628,8 @@ export function buildImapConnectionOptions(cfg: ImapConfig) {
   };
 }
 
-const defaultConnect: ImapConnect = async (cfg) => {
+const defaultConnect: ImapConnect = async (cfg, signal) => {
+  if (signal?.aborted) throw new ImapCallStopped();
   // imapflow swallows a failed SEARCH (and every mutation — see #181): it logs
   // the error through its logger and resolves `false`. With `logger: false` the
   // reason was simply gone, so a SEARCH that timed out or hit a server limit on
@@ -642,9 +660,14 @@ const defaultConnect: ImapConnect = async (cfg) => {
   // the error is swallowed; the pool's liveness probe reconnects on next use.
   // Same defect class as defaultIdleConnect in imapIdle.ts.
   client.on("error", () => {});
+  // A stopped call closes the half-open socket, which rejects connect() at once
+  // instead of leaving it to imapflow's 90s connection / 16s greeting timers.
+  const onAbort = () => client.close();
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     await client.connect();
   } catch (error) {
+    if (signal?.aborted) throw new ImapCallStopped();
     if (!cfg.secure && !cfg.allowPlaintext) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(
@@ -653,6 +676,8 @@ const defaultConnect: ImapConnect = async (cfg) => {
       );
     }
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
   return client as unknown as ImapClientLike;
 };
@@ -1635,14 +1660,62 @@ async function run(
 ): Promise<ImapListResult> {
   // Reads are idempotent → safe to retry once if a pooled connection is dead.
   // Route to the account named in the search args (C2 multi-account).
+  const scoped = { ...deps, account: deps.account ?? args.account };
+  try {
+    return await runOnClient(args, listMode, scoped);
+  } catch (error) {
+    if (!(error instanceof ImapCallStopped)) throw error;
+    // Stopped before any mailbox was read (connect, liveness probe or mailbox
+    // resolution stalled): report what was never reached, exactly as a stop
+    // mid-fan-out does, instead of holding the gate until imapflow gives up.
+    const where = args.mailbox ?? (listMode ? "INBOX" : "*");
+    const timedOutMailboxes = [where];
+    const label = scoped.config?.accountLabel ?? scoped.account ?? "default";
+    return {
+      text:
+        `No messages ${listMode ? "listed" : "matched"} via IMAP (account ${label}): ` +
+        `the IMAP server did not answer before the call stopped.` +
+        stoppedNote(timedOutMailboxes, deps.signal),
+      messages: [],
+      count: 0,
+      partial: true,
+      failedMailboxes: [],
+      failedMailboxReasons: {},
+      omittedMessages: [],
+      timedOutMailboxes,
+      stoppedBy: stoppedByDeadline(deps.signal) ? ("deadline" as const) : ("cancelled" as const),
+    };
+  }
+}
+
+/** Await a pre-mailbox step (LIST) under the call's stop signal. */
+async function stepOrStop<T>(
+  work: Promise<T>,
+  client: ImapClientLike,
+  cfg: ImapConfig,
+  deps: ImapDeps
+): Promise<T> {
+  const outcome = await raceStop(work, deps.signal);
+  if (outcome === STOPPED) {
+    abandonClient(client, cfg, deps);
+    throw new ImapCallStopped();
+  }
+  return outcome;
+}
+
+async function runOnClient(
+  args: ImapSearchArgs,
+  listMode: boolean,
+  deps: ImapDeps
+): Promise<ImapListResult> {
   return useClient(
-    { ...deps, account: deps.account ?? args.account },
+    deps,
     async (client, cfg) => {
       const unscopedSearch = !listMode && !args.mailbox;
       let paths: string[];
       let allMailboxCount = 0;
       if (unscopedSearch) {
-        const listed = await client.list();
+        const listed = await stepOrStop(client.list(), client, cfg, deps);
         const selectable = listed.filter((mailbox) => !hasMailboxFlag(mailbox, "\\Noselect"));
         const allMailbox = selectable.find(
           (mailbox) => mailbox.specialUse?.toLowerCase() === "\\all"
@@ -1653,7 +1726,14 @@ async function run(
           throw new Error(`No selectable IMAP mailboxes found for account ${cfg.accountLabel}.`);
         }
       } else {
-        paths = [await resolveMailboxPath(client, args.mailbox, listMode ? "list" : "search")];
+        paths = [
+          await stepOrStop(
+            resolveMailboxPath(client, args.mailbox, listMode ? "list" : "search"),
+            client,
+            cfg,
+            deps
+          ),
+        ];
       }
 
       const limit = args.limit ?? 50;
@@ -2182,30 +2262,79 @@ function scheduleIdleClose(key: string): void {
 // socket — the race that can leak connections past the per-account limit.
 const connecting = new Map<string, Promise<ImapClientLike>>();
 
-async function acquirePooled(cfg: ImapConfig): Promise<ImapClientLike> {
+/** Hard-close a pooled client WITHOUT logout and forget it (if still pooled). */
+function forgetPooled(key: string, client: ImapClientLike): void {
+  const entry = pools.get(key);
+  if (entry && entry.client === client) {
+    if (entry.idle) clearTimeout(entry.idle);
+    pools.delete(key);
+  }
+  try {
+    client.close?.();
+  } catch {
+    /* already closed */
+  }
+}
+
+/**
+ * The pooled connection for `cfg`, connecting if needed.
+ *
+ * With a `signal`, every wait in here is bounded by it: the liveness NOOP on a
+ * kept-alive connection and the connect itself. Both can stall indefinitely
+ * when the server or the network stops answering (a half-dead socket's NOOP
+ * waits for imapflow's 5-minute inactivity timer; a stalled handshake for its
+ * 90s connection timer), and every other tool call waits behind this one in
+ * the serial gate. On stop the stalled connection is closed (never logged out —
+ * logout would queue behind the stalled command) and {@link ImapCallStopped}
+ * is thrown.
+ */
+async function acquirePooled(cfg: ImapConfig, signal?: AbortSignal): Promise<ImapClientLike> {
+  if (signal?.aborted) throw new ImapCallStopped();
   const key = poolKey(cfg);
   const existing = pools.get(key);
   if (existing) {
     if (existing.idle) clearTimeout(existing.idle);
+    let alive: unknown;
     try {
-      await existing.client.noop(); // verify the kept-alive connection is still usable
-      return existing.client;
+      // verify the kept-alive connection is still usable
+      alive = await raceStop(existing.client.noop(), signal);
     } catch {
       await dropPool(key);
     }
+    if (alive === STOPPED) {
+      forgetPooled(key, existing.client);
+      throw new ImapCallStopped();
+    }
+    if (pools.get(key) === existing) return existing.client;
   }
   const inFlight = connecting.get(key);
   if (inFlight) return inFlight;
-  const p = (async () => {
-    const client = await poolConnect(cfg);
+  // The connect body checks whether it is still the current in-flight attempt.
+  const self: { p?: Promise<ImapClientLike> } = {};
+  const p = (async (): Promise<ImapClientLike> => {
+    const client = await (signal ? poolConnect(cfg, signal) : poolConnect(cfg));
+    // A connect whose caller stopped was dropped from `connecting` (below) so
+    // the next call starts fresh instead of joining a stalled handshake. If it
+    // completes after all, it must not overwrite — and leak — whatever that
+    // next call pooled.
+    if (connecting.get(key) !== self.p) {
+      client.close?.();
+      throw new ImapCallStopped();
+    }
     pools.set(key, { client });
     return client;
   })();
+  self.p = p;
   connecting.set(key, p);
+  const onStop = () => {
+    if (connecting.get(key) === p) connecting.delete(key);
+  };
+  signal?.addEventListener("abort", onStop, { once: true });
   try {
     return await p;
   } finally {
-    connecting.delete(key);
+    signal?.removeEventListener("abort", onStop);
+    if (connecting.get(key) === p) connecting.delete(key);
   }
 }
 
@@ -2269,8 +2398,9 @@ async function useClient<T>(
   retryOnDrop = false
 ): Promise<T> {
   const cfg = deps.config ?? resolveImapConfig(process.env, deps.account);
+  const signal = deps.signal;
   if (deps.connect) {
-    const client = await deps.connect(cfg);
+    const client = await (signal ? deps.connect(cfg, signal) : deps.connect(cfg));
     try {
       return await fn(client, cfg);
     } finally {
@@ -2279,15 +2409,25 @@ async function useClient<T>(
     }
   }
   const key = poolKey(cfg);
+  // Bounded by the call's stop signal even when the connect factory ignores
+  // it: a stalled acquisition must not hold the serial gate (see acquirePooled).
+  const acquire = async (): Promise<ImapClientLike> => {
+    const got = await raceStop(acquirePooled(cfg, signal), signal);
+    if (got === STOPPED) throw new ImapCallStopped();
+    return got;
+  };
   try {
-    const client = await acquirePooled(cfg);
+    const client = await acquire();
     const r = await fn(client, cfg);
     scheduleIdleClose(key);
     return r;
   } catch (e) {
+    // A stopped call already closed whatever stalled; a logout here would only
+    // queue behind it, and a retry would spend time the caller no longer has.
+    if (e instanceof ImapCallStopped || signal?.aborted) throw e;
     await dropPool(key);
     if (retryOnDrop) {
-      const client = await acquirePooled(cfg);
+      const client = await acquire();
       try {
         const r = await fn(client, cfg);
         scheduleIdleClose(key);

@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.66] - 2026-11-30
+
+### Fixed
+
+- **`list-messages` could hold every later tool call hostage when the IMAP server stalled.** Its IMAP path ran with no stop signal, and for both `list-messages` and `search-messages` the stages before the per-mailbox loop — the connect, the liveness NOOP on a kept-alive connection, and the mailbox LIST — were not bounded by one either. When Gmail stopped answering mid-handshake or mid-command, the call kept running after the MCP client had timed out, holding the serial gate. Every retry queued behind it and timed out in turn: a scheduled triage run on 2026-11-30 aborted after four consecutive 10s timeouts on one INBOX, even though the same mailbox answered a direct IMAP session in under a second. `list-messages` now uses the same cancel-or-deadline stop as `search-messages` (`APPLE_MAIL_MCP_SEARCH_DEADLINE_MS`, default 45s, measured from arrival). A stalled connect has its socket closed, and a stalled NOOP or LIST abandons the connection without a logout that would queue behind it. The call then returns at once with `partial: true` and `timedOutMailboxes` naming the mailbox it never reached. A stopped connect is also dropped from the single-flight map, so the next call reconnects instead of joining the dead handshake, and a late completion is closed rather than pooled over the new connection. Regression coverage is in `src/services/imapClient.listStall.test.ts`. One existing expectation changed: a search cancelled before it starts now reports `timedOutMailboxes: ["*"]`, because the mailbox LIST is no longer awaited once the call has stopped.
+
 ## [2.20.65] - 2026-11-25
 ### Changed
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
