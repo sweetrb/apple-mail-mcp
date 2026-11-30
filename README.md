@@ -827,6 +827,7 @@ for an explicitly-named IMAP account, never on an omitted account.
 | `APPLE_MAIL_MCP_IMAP_PASSWORD`         | No       | —                | Password (if set, used instead of the Keychain)                                                                                                                                                                                                                                     |
 | `APPLE_MAIL_MCP_IMAP_KEYCHAIN_SERVICE` | No       | —                | Keychain item service/server name                                                                                                                                                                                                                                                   |
 | `APPLE_MAIL_MCP_IMAP_KEYCHAIN_ACCOUNT` | No       | = user           | Keychain item account                                                                                                                                                                                                                                                               |
+| `APPLE_MAIL_MCP_IMAP_FROM`             | No       | = user           | Sender address for threaded drafts when the login is not an address (see `docs/IMAP-SETUP.md`)                                                                                                                                                                                      |
 | `APPLE_MAIL_MCP_IMAP_ACCOUNTS`         | No       | —                | JSON array of **additional** IMAP accounts for multi-account setups (see below)                                                                                                                                                                                                     |
 | `APPLE_MAIL_MCP_IMAP_IDLE`             | No       | `0`              | Set `1` to enable IMAP IDLE push notifications (new-mail alerts) for every configured account                                                                                                                                                                                       |
 | `APPLE_MAIL_MCP_IMAP_IDLE_MS`          | No       | `30000`          | Idle timeout (ms) before a pooled IMAP connection is closed (`0` = never close)                                                                                                                                                                                                     |
@@ -837,7 +838,7 @@ for an explicitly-named IMAP account, never on an omitted account.
 **Multiple IMAP accounts (C2):** set `APPLE_MAIL_MCP_IMAP_ACCOUNTS` to a JSON array, e.g.
 `[{"account":"Work","user":"me@co.com","host":"imap.co.com","keychainService":"imap.co.com"}]`.
 Each entry accepts `account`, `user`, `host`, `port`, `password`, `keychainService`,
-`keychainAccount`. Calls route to the account matching their `account` argument (or the
+`keychainAccount`, `from`. Calls route to the account matching their `account` argument (or the
 decoded `imap:` id), and each account keeps its own pooled connection.
 
 Non-implicit-TLS IMAP connections require STARTTLS and fail closed when the server

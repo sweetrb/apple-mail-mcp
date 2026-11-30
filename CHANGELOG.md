@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.68] - 2026-12-01
+
+### Added
+
+- **Per-account sender address for threaded drafts (`from` / `APPLE_MAIL_MCP_IMAP_FROM`).** `create-draft` with `inReplyTo`/`references` composes the draft itself and files it over IMAP, and when SMTP was not configured for that account its From was the IMAP login. Where the login is an account ID rather than an address (some hosting providers use logins like `m0123456`), the draft got `From: m0123456`, and Mail showed it with no sender. Setting `APPLE_MAIL_MCP_SMTP_USER`/`_FROM` fixed this for the primary SMTP account only, so a Mac with several such desk addresses had no way to give each its own. An entry in `APPLE_MAIL_MCP_IMAP_ACCOUNTS` now takes an optional `from`, and `APPLE_MAIL_MCP_IMAP_FROM` does the same for the single-account form; a display name is allowed. The order is: the SMTP From when SMTP is this account (unchanged, so a threaded draft and the Sent copy of an SMTP send from that account name the same sender), then the account's `from`, then the login (unchanged when `from` is absent). The Sent copy itself needs no change: it is built from the exact message SMTP delivered, so its From is already the delivered one. `from` must be exactly one address with no CR/LF/NUL. An invalid value is never silently dropped back to the login: a threaded draft for that account fails with the reason and files nothing, `doctor` warns, and other accounts keep working. Documented in `docs/IMAP-SETUP.md`; coverage in `src/tools/threading.test.ts`. Contributed by @jacksoncalling (#392).
+
 ## [2.20.67] - 2026-11-30
 
 ### Fixed

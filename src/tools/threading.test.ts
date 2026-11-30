@@ -17,6 +17,7 @@ import { IN_REPLY_TO_SCHEMA, REFERENCES_SCHEMA } from "@/schemas.js";
 import { composeRawMime, sendViaSmtp, type SmtpConfig } from "@/services/smtpMailer.js";
 import {
   imapAppendDraft,
+  listImapFromErrors,
   resolveDraftImapAccount,
   type ImapClientLike,
   type ImapConfig,
@@ -201,6 +202,71 @@ describe("create-draft with threading → IMAP Drafts (#267)", () => {
     expect(header(filed.raw as string, "From")).toBe("me@example.com");
   });
 
+  it("uses the account's configured from when the login is an account ID (#392)", async () => {
+    const { d, filed } = deps({
+      resolveAccount: () => ({ label: "Desk", user: "m0123456", from: "desk@example.com" }),
+      smtpIdentity: () => ({}),
+    });
+    const result = await runThreadedDraft(d, {
+      to: ["x@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<p@x.y>",
+      account: "Desk",
+    });
+    expect(result.isError).not.toBe(true);
+    expect(header(filed.raw as string, "From")).toBe("desk@example.com");
+  });
+
+  it("keeps a display name in the configured from (#392)", async () => {
+    const { d, filed } = deps({
+      resolveAccount: () => ({
+        label: "Desk",
+        user: "m0123456",
+        from: "Desk Team <desk@example.com>",
+      }),
+      smtpIdentity: () => ({}),
+    });
+    await runThreadedDraft(d, {
+      to: ["x@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<p@x.y>",
+    });
+    const from = header(filed.raw as string, "From") ?? "";
+    expect(from).toContain("Desk Team");
+    expect(from).toContain("<desk@example.com>");
+    expect(from).not.toContain("m0123456");
+  });
+
+  it("prefers the SMTP From when SMTP is this account, so draft and Sent copy agree (#392)", async () => {
+    const { d, filed } = deps({
+      resolveAccount: () => ({ label: "Work", user: "me@example.com", from: "other@example.com" }),
+      smtpIdentity: () => ({ user: "me@example.com", from: "alias@example.com" }),
+    });
+    await runThreadedDraft(d, {
+      to: ["x@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<p@x.y>",
+    });
+    expect(header(filed.raw as string, "From")).toBe("alias@example.com");
+  });
+
+  it("uses the configured from when SMTP is a different account (#392)", async () => {
+    const { d, filed } = deps({
+      resolveAccount: () => ({ label: "Desk", user: "m0123456", from: "desk@example.com" }),
+      smtpIdentity: () => ({ user: "me@example.com", from: "alias@example.com" }),
+    });
+    await runThreadedDraft(d, {
+      to: ["x@example.com"],
+      subject: "s",
+      body: "b",
+      inReplyTo: "<p@x.y>",
+    });
+    expect(header(filed.raw as string, "From")).toBe("desk@example.com");
+  });
+
   it("fails loudly — nothing filed — when no IMAP account can carry the draft", async () => {
     const { d } = deps({
       resolveAccount: () => {
@@ -274,6 +340,91 @@ describe("resolveDraftImapAccount (#267)", () => {
   it("uses the only configured account when there is exactly one", () => {
     const one = { APPLE_MAIL_MCP_IMAP_USER: "solo@example.com", APPLE_MAIL_MCP_IMAP_PASSWORD: "x" };
     expect(resolveDraftImapAccount(undefined, undefined, one).user).toBe("solo@example.com");
+  });
+});
+
+describe("per-account IMAP from (#392)", () => {
+  const accounts = (entries: Record<string, unknown>[]) => ({
+    APPLE_MAIL_MCP_IMAP_ACCOUNTS: JSON.stringify(entries),
+  });
+
+  it("returns the entry's from, and none when it is absent or empty", () => {
+    const env = accounts([
+      { account: "Desk", user: "m0123456", host: "imap.example.test", from: " desk@example.com " },
+      { account: "Home", user: "me@home.example", password: "x" },
+      { account: "Blank", user: "m0999999", host: "imap.example.test", from: "" },
+    ]);
+    expect(resolveDraftImapAccount("Desk", undefined, env)).toEqual({
+      label: "Desk",
+      user: "m0123456",
+      from: "desk@example.com",
+    });
+    expect(resolveDraftImapAccount("Home", undefined, env)).not.toHaveProperty("from");
+    expect(resolveDraftImapAccount("Blank", undefined, env)).not.toHaveProperty("from");
+    expect(listImapFromErrors(env)).toEqual([]);
+  });
+
+  it("reads APPLE_MAIL_MCP_IMAP_FROM for the single-account form", () => {
+    const env = {
+      APPLE_MAIL_MCP_IMAP_USER: "m0123456",
+      APPLE_MAIL_MCP_IMAP_ACCOUNT: "Desk",
+      APPLE_MAIL_MCP_IMAP_HOST: "imap.example.test",
+      APPLE_MAIL_MCP_IMAP_FROM: "Desk Team <desk@example.com>",
+    };
+    expect(resolveDraftImapAccount(undefined, undefined, env)).toEqual({
+      label: "Desk",
+      user: "m0123456",
+      from: "Desk Team <desk@example.com>",
+    });
+  });
+
+  it.each([
+    ["two addresses", "a@example.com, b@example.com"],
+    ["no address", "Desk Team"],
+    ["a group", "Team: a@example.com;"],
+    ["a header injection", "desk@example.com\r\nBcc: victim@example.com"],
+    ["a non-string", 42],
+  ])("refuses a threaded draft for %s, and names the account", (_name, from) => {
+    const env = accounts([
+      { account: "Desk", user: "m0123456", host: "imap.example.test", from },
+      { account: "Home", user: "me@home.example", password: "x", from: "me@home.example" },
+    ]);
+    expect(() => resolveDraftImapAccount("Desk", undefined, env)).toThrow(
+      /APPLE_MAIL_MCP_IMAP_ACCOUNTS entry "Desk": "from" must be/
+    );
+    // One bad entry does not take the other accounts down.
+    expect(resolveDraftImapAccount("Home", undefined, env).from).toBe("me@home.example");
+    expect(listImapFromErrors(env)).toHaveLength(1);
+  });
+
+  it("refuses an invalid APPLE_MAIL_MCP_IMAP_FROM by name", () => {
+    const env = {
+      APPLE_MAIL_MCP_IMAP_USER: "m0123456",
+      APPLE_MAIL_MCP_IMAP_FROM: "not an address",
+    };
+    expect(() => resolveDraftImapAccount(undefined, undefined, env)).toThrow(
+      /^APPLE_MAIL_MCP_IMAP_FROM: "from" must be one email address/
+    );
+  });
+
+  it("files the draft From the configured address end to end", async () => {
+    const env = accounts([
+      { account: "Desk", user: "m0123456", host: "imap.example.test", from: "desk@example.com" },
+    ]);
+    let raw = "";
+    await runThreadedDraft(
+      {
+        resolveAccount: (account, smtpUser) => resolveDraftImapAccount(account, smtpUser, env),
+        smtpIdentity: () => ({}),
+        compose: composeRawMime,
+        append: async (account, bytes) => {
+          raw = bytes.toString();
+          return { mailbox: "Drafts", account };
+        },
+      },
+      { to: ["x@example.com"], subject: "s", body: "b", inReplyTo: "<p@x.y>", account: "Desk" }
+    );
+    expect(header(raw, "From")).toBe("desk@example.com");
   });
 });
 

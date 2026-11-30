@@ -60209,6 +60209,7 @@ __export(imapClient_exports, {
   isGmailHost: () => isGmailHost,
   isImapAccount: () => isImapAccount,
   listImapAccountLabels: () => listImapAccountLabels,
+  listImapFromErrors: () => listImapFromErrors,
   mailFlagBitsFor: () => mailFlagBitsFor,
   mailFlagColorIndex: () => mailFlagColorIndex,
   matchMailbox: () => matchMailbox,
@@ -60260,6 +60261,19 @@ function depsForAccount(account, deps) {
 function depsForMessageRef(ref, deps) {
   return depsForAccount(ref.account, deps);
 }
+function parseImapFrom(value, where) {
+  if (value === void 0 || value === null) return {};
+  if (typeof value !== "string") return { fromError: `${where}: "from" must be a string.` };
+  const trimmed = value.trim();
+  if (!trimmed) return {};
+  const bad = { fromError: `${where}: "from" must be one email address, got "${trimmed}".` };
+  if (/[\r\n\0]/.test(trimmed)) return bad;
+  const parsed = addressparser_default(trimmed);
+  if (parsed.length !== 1 || !("address" in parsed[0])) return bad;
+  const address = parsed[0].address?.trim() ?? "";
+  if (!/^[^\s@]+@[^\s@]+$/.test(address)) return bad;
+  return { from: trimmed };
+}
 function isTruthySetting(value) {
   return /^(1|true|yes|on)$/i.test(value?.trim() ?? "");
 }
@@ -60284,7 +60298,8 @@ function listImapAccountSpecs(env = process.env) {
       port: env[IMAP_ENV.port] ? Number.parseInt(env[IMAP_ENV.port], 10) : 993,
       password: env[IMAP_ENV.password],
       keychainService: env[IMAP_ENV.keychainService]?.trim(),
-      keychainAccount: env[IMAP_ENV.keychainAccount]?.trim()
+      keychainAccount: env[IMAP_ENV.keychainAccount]?.trim(),
+      ...parseImapFrom(env[IMAP_ENV.from], IMAP_ENV.from)
     };
     specs.push(legacy);
     seen.add(imapIdentityKey(legacy));
@@ -60318,7 +60333,8 @@ function listImapAccountSpecs(env = process.env) {
             port,
             password: str(a.password),
             keychainService: str(a.keychainService),
-            keychainAccount: str(a.keychainAccount)
+            keychainAccount: str(a.keychainAccount),
+            ...parseImapFrom(a.from, `${IMAP_ENV.accounts} entry "${label}"`)
           });
         }
       }
@@ -61489,7 +61505,15 @@ function resolveDraftImapAccount(account, smtpUser, env = process.env) {
       );
     }
   }
-  return { label: spec.accountLabel, user: spec.user };
+  if (spec.fromError) throw new Error(spec.fromError);
+  return {
+    label: spec.accountLabel,
+    user: spec.user,
+    ...spec.from ? { from: spec.from } : {}
+  };
+}
+function listImapFromErrors(env = process.env) {
+  return listImapAccountSpecs(env).flatMap((s) => s.fromError ? [s.fromError] : []);
 }
 async function imapAppendDraft(account, raw, deps = {}) {
   return withClient({ ...deps, account: deps.account ?? account }, async (client, cfg) => {
@@ -62603,6 +62627,7 @@ var init_imapClient = __esm({
     "use strict";
     init_callStop();
     import_imapflow = __toESM(require_imap_flow(), 1);
+    init_addressparser();
     init_smtpMailer();
     init_docsUrls();
     init_attachmentName();
@@ -62622,6 +62647,7 @@ var init_imapClient = __esm({
       keychainService: "APPLE_MAIL_MCP_IMAP_KEYCHAIN_SERVICE",
       keychainAccount: "APPLE_MAIL_MCP_IMAP_KEYCHAIN_ACCOUNT",
       allowPlaintext: "APPLE_MAIL_MCP_IMAP_ALLOW_PLAINTEXT",
+      from: "APPLE_MAIL_MCP_IMAP_FROM",
       // C2 multi-account: JSON array of additional accounts, e.g.
       // [{"account":"Work","user":"me@co.com","host":"imap.co.com","keychainService":"imap.co.com"}]
       accounts: "APPLE_MAIL_MCP_IMAP_ACCOUNTS"

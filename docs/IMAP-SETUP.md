@@ -216,8 +216,36 @@ vars above define the first/default account; the array adds the rest:
 ```
 
 Each array entry accepts: `account`, `user`, `host`, `port`, `password`
-(discouraged — prefer Keychain), `keychainService`, `keychainAccount`. Each
-account keeps its own pooled IMAP connection.
+(discouraged — prefer Keychain), `keychainService`, `keychainAccount`, `from`.
+Each account keeps its own pooled IMAP connection.
+
+### Sender address when the login is not an address
+
+`create-draft` with `inReplyTo`/`references` composes the draft itself and files
+it over IMAP. Its From is the account's IMAP login. With Gmail or iCloud the
+login is the address, so that is right. Some hosting providers log in with an
+account ID instead (for example `m0123456`); the draft then gets
+`From: m0123456`, and Mail shows it with no sender.
+
+Give such an account its address with `from` (array entry) or
+`APPLE_MAIL_MCP_IMAP_FROM` (single-account form). A display name is allowed:
+
+```json
+{
+  "APPLE_MAIL_MCP_IMAP_ACCOUNTS": "[{\"account\":\"Desk\",\"user\":\"m0123456\",\"host\":\"imap.example.com\",\"keychainService\":\"imap.example.com\",\"keychainAccount\":\"m0123456\",\"from\":\"Desk Team <desk@example.com>\"}]"
+}
+```
+
+- Without `from`, nothing changes: the login is the From.
+- When SMTP is configured for the same login, the SMTP From still wins, so a
+  threaded draft names the same sender as the Sent copy of an SMTP send from that
+  account.
+- `from` must be exactly one address. Anything else (two addresses, no address, a
+  line break) makes `doctor` warn and threaded drafts for that account fail with
+  the reason, instead of falling back to the login. Other accounts are not
+  affected.
+- `from` only sets the draft's header. It is not used to log in, and it does not
+  change SMTP sending.
 
 **The array alone is enough.** You do not need the legacy single-account vars:
 listing every account in `APPLE_MAIL_MCP_IMAP_ACCOUNTS` and setting none of
@@ -403,6 +431,7 @@ GUI is ignoring.
 | `APPLE_MAIL_MCP_IMAP_PASSWORD`                               | Password (discouraged; prefer Keychain).                                                                                                                                                                                                                                                                                                               |
 | `APPLE_MAIL_MCP_IMAP_KEYCHAIN_SERVICE`                       | Keychain item service/server name.                                                                                                                                                                                                                                                                                                                     |
 | `APPLE_MAIL_MCP_IMAP_KEYCHAIN_ACCOUNT`                       | Keychain item account (default = USER).                                                                                                                                                                                                                                                                                                                |
+| `APPLE_MAIL_MCP_IMAP_FROM`                                   | Sender address for threaded drafts of the single account when its login is not an address (default = USER). Array entries use `from`.                                                                                                                                                                                                                  |
 | `APPLE_MAIL_MCP_IMAP_ACCOUNTS`                               | JSON array of accounts (multi-account). Sufficient on its own; also enables IMAP.                                                                                                                                                                                                                                                                      |
 | `APPLE_MAIL_MCP_IMAP_IDLE`                                   | `1` to enable IMAP IDLE new-mail push.                                                                                                                                                                                                                                                                                                                 |
 | `APPLE_MAIL_MCP_IMAP_IDLE_MS`                                | Pooled-connection idle timeout in ms (default `30000`; `0` = never close).                                                                                                                                                                                                                                                                             |

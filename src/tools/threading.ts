@@ -63,11 +63,14 @@ export function sendEmailThreading(
 }
 
 export interface ThreadedDraftDeps {
-  /** Pick the IMAP account (label + login) the draft is filed under; throws when it can't. */
+  /**
+   * Pick the IMAP account (label + login, plus its configured sender address
+   * if any) the draft is filed under; throws when it can't.
+   */
   resolveAccount: (
     account: string | undefined,
     smtpUser: string | undefined
-  ) => { label: string; user: string };
+  ) => { label: string; user: string; from?: string };
   /** SMTP identity from config, without touching the Keychain. */
   smtpIdentity: () => { user?: string; from?: string };
   compose: (opts: SmtpSendOptions, from: string) => Promise<Buffer>;
@@ -111,11 +114,15 @@ export async function runThreadedDraft(
     const smtp = deps.smtpIdentity();
     const acct = deps.resolveAccount(args.account, smtp.user);
     // Same identity convention as the Sent copy: when SMTP is this account,
-    // its configured From (e.g. a domain alias) is the author.
+    // its configured From (e.g. a domain alias) is the author, so a draft and
+    // the Sent copy of an SMTP send from this account name the same sender.
+    // Otherwise the account's own `from`, else its login. The login is wrong
+    // where it is an account ID rather than an address: Mail shows such a
+    // draft with no sender.
     const from =
       smtp.user && smtp.user.toLowerCase() === acct.user.toLowerCase() && smtp.from
         ? smtp.from
-        : acct.user;
+        : (acct.from ?? acct.user);
     const raw = await deps.compose(
       {
         to: args.to,
