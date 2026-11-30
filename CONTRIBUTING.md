@@ -17,7 +17,7 @@ Thank you for your interest in contributing! This document provides guidelines f
    corepack enable && pnpm install --frozen-lockfile
    ```
 
-   This repo pins pnpm via `packageManager` in `package.json` — `corepack enable` provides it. Development needs Node >= 22.13 (CI tests on Node 22 and 24); the published server itself runs on Node >= 20. A `preinstall` guard rejects `npm install`/`yarn` in a git checkout: they resolve dependencies off-lockfile, so the committed bundle would mismatch CI.
+   This repo pins pnpm via `packageManager` in `package.json` — `corepack enable` provides it. Development needs Node >= 22.13 (CI tests on Node 22 and 24); the published server itself runs on Node >= 20. A guard at the start of the `prepare` script rejects `npm install`/`yarn` in a git checkout: they resolve dependencies off-lockfile, so the committed bundle would mismatch CI. The guard deliberately lives in `prepare`, not `preinstall`: npm never runs `prepare` when installing the published tarball from the registry, so consumers (including those using npm's `strict-allow-scripts`) see no install-time scripts. Don't add `preinstall`/`install`/`postinstall` scripts.
 
 3. **Build the project**
 

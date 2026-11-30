@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.67] - 2026-11-30
+
+### Fixed
+
+- **Installing with npm's `strict-allow-scripts` failed with `ESTRICTALLOWSCRIPTS`.** The published package carried a `preinstall` script — a contributor-only guard that rejects `npm install`/`yarn` inside a git checkout of this repo — so `npm install --strict-allow-scripts=true apple-mail-mcp` (npm 11.20) refused the package as having an install script not covered by `allowScripts`, even though the guard was a no-op outside a checkout. The package now ships no install-time scripts: the unchanged pnpm-only guard moved to the front of the `prepare` script, which npm never runs when installing a registry tarball, and still hard-fails a plain `npm install` in a clone. Reported against apple-notes-mcp as sweetrb/apple-notes-mcp#345 by @wsmartf.
+
 ## [2.20.66] - 2026-11-30
 
 ### Fixed
