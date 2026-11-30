@@ -2621,7 +2621,7 @@ In a JSON string literal, `\\` — two characters — denotes **one** literal ba
 
 ## Development
 
-This repo is **pnpm-only** — `package.json`'s `preinstall` guard hard-fails an `npm install`, because npm resolves off-lockfile and the committed bundle would then mismatch CI.
+This repo is **pnpm-only** — a guard at the start of `package.json`'s `prepare` script hard-fails an `npm install` in a git checkout, because npm resolves off-lockfile and the committed bundle would then mismatch CI. (It lives in `prepare`, which npm never runs for registry installs, so the published package ships no install-time scripts.)
 
 ```bash
 corepack enable && pnpm install --frozen-lockfile   # Install dependencies
