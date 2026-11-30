@@ -131,7 +131,9 @@ describe("#276 — a stopped IMAP search releases instead of running to completi
     expect(r.count).toBe(0);
     expect(r.partial).toBe(true);
     expect(r.stoppedBy).toBe("cancelled");
-    expect(r.timedOutMailboxes).toEqual(["INBOX", "Archive", "Recovered"]);
+    // The mailbox LIST itself is never awaited once stopped (it can stall too),
+    // so an unscoped search reports every mailbox as "*".
+    expect(r.timedOutMailboxes).toEqual(["*"]);
     expect(r.text).toContain("Stopped by the request being cancelled");
   });
 

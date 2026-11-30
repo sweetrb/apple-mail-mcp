@@ -1433,7 +1433,7 @@ registerTool(
   "list-messages",
   {
     description:
-      "Use when: browsing a mailbox's recent messages (optionally filtered by sender or unread-only) with pagination via limit/offset, and you need their ids.\nReturns: messages with id, date, subject, sender, mailbox and account (each text line names its mailbox and account when the results can come from more than one), and flagColor when flagged with an explicit color (plus partial-coverage diagnostics when some mailboxes were skipped).\nDo not use when: you have specific search criteria like subject/date/flags/flag color (use search-messages, which also supports filtering by flagColor) or already have an id and want the body (use get-message).\nLike search-messages, use this to obtain the ids that read/mark/delete/move and batch tools require.",
+      "Use when: browsing a mailbox's recent messages (optionally filtered by sender or unread-only) with pagination via limit/offset, and you need their ids.\nReturns: messages with id, date, subject, sender, mailbox and account (each text line names its mailbox and account when the results can come from more than one), and flagColor when flagged with an explicit color (plus partial-coverage diagnostics when some mailboxes were skipped). An IMAP listing stops at its deadline (APPLE_MAIL_MCP_SEARCH_DEADLINE_MS, default 45s) or when the request is cancelled, returning partial: true and timedOutMailboxes instead of holding later calls behind it.\nDo not use when: you have specific search criteria like subject/date/flags/flag color (use search-messages, which also supports filtering by flagColor) or already have an id and want the body (use get-message).\nLike search-messages, use this to obtain the ids that read/mark/delete/move and batch tools require.",
     inputSchema: {
       mailbox: z
         .string()
@@ -1464,26 +1464,44 @@ registerTool(
     //     deep offsets in a merged multi-account list are approximate — recommend
     //     scoping with an `account` for exact pagination.
     if (shouldUseImap(account)) {
-      if (account !== undefined) {
-        const r = await imapListMessages({ mailbox, account, limit, offset, from, unreadOnly });
-        return successResponse(r.text, {
-          messages: r.messages,
-          count: r.count,
-          partial: r.partial,
-          failedMailboxes: r.failedMailboxes,
-          failedMailboxReasons: r.failedMailboxReasons,
-          omittedMessages: r.omittedMessages,
+      // Same "stop now" as search-messages (#276): the client's cancel or the
+      // per-call deadline. list-messages used to run without one, so a Gmail
+      // connect or command that stalled kept running after the client gave up,
+      // holding the serial gate — every retry then timed out behind it.
+      const stop = createCallStop(currentCallTiming(), searchDeadlineMs());
+      const signal = stop.signal;
+      try {
+        if (account !== undefined) {
+          const r = await imapListMessages(
+            { mailbox, account, limit, offset, from, unreadOnly },
+            { signal }
+          );
+          return successResponse(r.text, {
+            messages: r.messages,
+            count: r.count,
+            partial: r.partial,
+            failedMailboxes: r.failedMailboxes,
+            failedMailboxReasons: r.failedMailboxReasons,
+            omittedMessages: r.omittedMessages,
+            ...(r.timedOutMailboxes?.length
+              ? { timedOutMailboxes: r.timedOutMailboxes, stoppedBy: r.stoppedBy }
+              : {}),
+          });
+        }
+        const fan = await fanOutImapMessages({ mailbox, limit, offset, from, unreadOnly }, "list", {
+          signal,
         });
+        const { appleScriptOnly, listFailure } = appleScriptOnlyAccounts(resolveImapConfigs());
+        const apple = withAccountListFailure(
+          appleScanForAccounts(appleScriptOnly, (acctName) =>
+            mailManager.listMessagesWithDiagnostics(mailbox, acctName, limit, from, offset)
+          ),
+          listFailure
+        );
+        return mergedMessageResponse(fan, apple, limit, "listed", signal);
+      } finally {
+        stop.dispose();
       }
-      const fan = await fanOutImapMessages({ mailbox, limit, offset, from, unreadOnly }, "list");
-      const { appleScriptOnly, listFailure } = appleScriptOnlyAccounts(resolveImapConfigs());
-      const apple = withAccountListFailure(
-        appleScanForAccounts(appleScriptOnly, (acctName) =>
-          mailManager.listMessagesWithDiagnostics(mailbox, acctName, limit, from, offset)
-        ),
-        listFailure
-      );
-      return mergedMessageResponse(fan, apple, limit, "listed");
     }
 
     const { messages, diagnostics } = mailManager.listMessagesWithDiagnostics(
