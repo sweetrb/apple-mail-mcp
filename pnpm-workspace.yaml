@@ -39,8 +39,12 @@ overrides:
   # typecheck and tests pass on minimatch 11 (3 -> 11 works because eslint only
   # calls minimatch through its CJS interop). Never an exact pin, for the reason
   # recorded on fast-uri above.
-  "minimatch@>=3.0.0 <4": ">=11.0.1 <12"
-  "minimatch@>=10.0.0 <11": ">=11.0.1 <12"
+  # 2026-12-02: raised the floor to 11.0.9 for GHSA-cf2h-pxjq-68xw (high, fixed
+  # in 11.0.7) and GHSA-c859-jr93-m5j4 (moderate, fixed in 11.0.8). 11.0.9 is
+  # past the 7-day soak; 11.0.10 (published 2026-11-30) is not, so the floor
+  # stops at 11.0.9 and no minimumReleaseAgeExclude carve-out is used.
+  "minimatch@>=3.0.0 <4": ">=11.0.9 <12"
+  "minimatch@>=10.0.0 <11": ">=11.0.9 <12"
   # GHSA-rmxm-3fg6-px4f (moderate): serveStatic double-decode, fixed in 2.1.3
   # (published 2026-09-29, past the 7-day soak). This was an EXACT pin
   # (`2.0.10`), which is a ceiling: it held the tree on the vulnerable version
