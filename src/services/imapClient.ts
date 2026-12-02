@@ -21,6 +21,8 @@
  *   APPLE_MAIL_MCP_IMAP_PASSWORD  (else Keychain via the two vars below)
  *   APPLE_MAIL_MCP_IMAP_ALLOW_PLAINTEXT (explicitly allow a non-TLS connection; default off)
  *   APPLE_MAIL_MCP_IMAP_KEYCHAIN_SERVICE / _KEYCHAIN_ACCOUNT
+ *   APPLE_MAIL_MCP_IMAP_FROM      (optional sender address for threaded drafts
+ *                                  when the login is not an address; default = USER)
  *   APPLE_MAIL_MCP_IMAP_ACCOUNTS  (JSON array; the multi-account form — see
  *                                  listImapAccountSpecs. Sufficient on its own)
  *
@@ -35,6 +37,7 @@ import {
 } from "@/utils/callStop.js";
 import { createHash } from "node:crypto";
 import { ImapFlow } from "imapflow";
+import addressparser from "nodemailer/lib/addressparser/index.js";
 import { readKeychainPassword } from "@/services/smtpMailer.js";
 import { SETUP_HINT } from "@/utils/docsUrls.js";
 import { sameAttachmentName } from "@/utils/attachmentName.js";
@@ -73,6 +76,7 @@ export const IMAP_ENV = {
   keychainService: "APPLE_MAIL_MCP_IMAP_KEYCHAIN_SERVICE",
   keychainAccount: "APPLE_MAIL_MCP_IMAP_KEYCHAIN_ACCOUNT",
   allowPlaintext: "APPLE_MAIL_MCP_IMAP_ALLOW_PLAINTEXT",
+  from: "APPLE_MAIL_MCP_IMAP_FROM",
   // C2 multi-account: JSON array of additional accounts, e.g.
   // [{"account":"Work","user":"me@co.com","host":"imap.co.com","keychainService":"imap.co.com"}]
   accounts: "APPLE_MAIL_MCP_IMAP_ACCOUNTS",
@@ -376,6 +380,34 @@ interface ImapAccountSpec {
   password?: string;
   keychainService?: string;
   keychainAccount?: string;
+  /**
+   * The account's sender address, for a threaded draft filed over IMAP when
+   * the login is not an address (some hosts log in with an account ID).
+   * Absent means the login is used, exactly as before.
+   */
+  from?: string;
+  /** Why the configured `from` was rejected; a threaded draft refuses to file while set. */
+  fromError?: string;
+}
+
+/**
+ * Validate an optional per-account `from`: exactly one address (a display
+ * name is allowed), no CR/LF/NUL. Empty or absent yields `{}` so the login
+ * stays the sender. An invalid value is kept as an error, never dropped, so a
+ * typo can't quietly fall back to the login.
+ */
+function parseImapFrom(value: unknown, where: string): { from?: string; fromError?: string } {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "string") return { fromError: `${where}: "from" must be a string.` };
+  const trimmed = value.trim();
+  if (!trimmed) return {};
+  const bad = { fromError: `${where}: "from" must be one email address, got "${trimmed}".` };
+  if (/[\r\n\0]/.test(trimmed)) return bad;
+  const parsed = addressparser(trimmed);
+  if (parsed.length !== 1 || !("address" in parsed[0])) return bad;
+  const address = parsed[0].address?.trim() ?? "";
+  if (!/^[^\s@]+@[^\s@]+$/.test(address)) return bad;
+  return { from: trimmed };
 }
 
 function isTruthySetting(value: string | undefined): boolean {
@@ -449,6 +481,7 @@ function listImapAccountSpecs(env: NodeJS.ProcessEnv = process.env): ImapAccount
       password: env[IMAP_ENV.password],
       keychainService: env[IMAP_ENV.keychainService]?.trim(),
       keychainAccount: env[IMAP_ENV.keychainAccount]?.trim(),
+      ...parseImapFrom(env[IMAP_ENV.from], IMAP_ENV.from),
     };
     specs.push(legacy);
     seen.add(imapIdentityKey(legacy));
@@ -486,6 +519,7 @@ function listImapAccountSpecs(env: NodeJS.ProcessEnv = process.env): ImapAccount
             password: str(a.password),
             keychainService: str(a.keychainService),
             keychainAccount: str(a.keychainAccount),
+            ...parseImapFrom(a.from, `${IMAP_ENV.accounts} entry "${label}"`),
           });
         }
       }
@@ -2818,7 +2852,17 @@ export function resolveDraftImapAccount(
       );
     }
   }
-  return { label: spec.accountLabel, user: spec.user };
+  if (spec.fromError) throw new Error(spec.fromError);
+  return {
+    label: spec.accountLabel,
+    user: spec.user,
+    ...(spec.from ? { from: spec.from } : {}),
+  };
+}
+
+/** Invalid per-account `from` settings, one message each, for `doctor`. */
+export function listImapFromErrors(env: NodeJS.ProcessEnv = process.env): string[] {
+  return listImapAccountSpecs(env).flatMap((s) => (s.fromError ? [s.fromError] : []));
 }
 
 /** Where {@link imapAppendDraft} filed the draft. */

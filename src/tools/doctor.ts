@@ -7,7 +7,12 @@
  * @module tools/doctor
  */
 import type { AppleMailManager } from "@/services/appleMailManager.js";
-import { imapHealthCheck, IMAP_ENV, listImapAccountLabels } from "@/services/imapClient.js";
+import {
+  imapHealthCheck,
+  IMAP_ENV,
+  listImapAccountLabels,
+  listImapFromErrors,
+} from "@/services/imapClient.js";
 import { SMTP_ENV, isSmtpConfigured, parseSmtpIdentities } from "@/services/smtpMailer.js";
 import { SETUP_GUIDE_URL } from "@/utils/docsUrls.js";
 import { BODY_INDEX_ENV, bodyIndexStatus, type BodyIndexStatus } from "@/utils/bodyIndexSync.js";
@@ -85,6 +90,14 @@ export async function runDoctor(mailManager: AppleMailManager): Promise<DoctorRe
         detail: h.ok
           ? `connected to ${h.host}`
           : `connection failed: ${h.error ?? "the health check reported no detail"}. Check the Keychain password and host/port.`,
+      });
+    }
+    const fromErrors = listImapFromErrors();
+    if (fromErrors.length > 0) {
+      checks.push({
+        name: "IMAP sender address",
+        status: "warn",
+        detail: `${fromErrors.join(" ")} Threaded drafts for that account are refused until it is fixed or removed.`,
       });
     }
   }

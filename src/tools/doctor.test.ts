@@ -103,6 +103,25 @@ describe("runDoctor (C3)", () => {
     expect(imap?.detail).toMatch(/No IMAP password for account "Work"/);
   });
 
+  it("#392: warns about an invalid per-account from, and only then", async () => {
+    vi.stubEnv("APPLE_MAIL_MCP_IMAP_USER", "");
+    vi.stubEnv("APPLE_MAIL_MCP_SMTP_HOST", "");
+    const desk = { account: "Desk", user: "m0123456", host: "imap.example.test" };
+    vi.stubEnv(
+      "APPLE_MAIL_MCP_IMAP_ACCOUNTS",
+      JSON.stringify([{ ...desk, from: "desk@example.com" }])
+    );
+    const ok = await runDoctor(fakeManager());
+    expect(ok.checks.find((c) => c.name === "IMAP sender address")).toBeUndefined();
+
+    vi.stubEnv("APPLE_MAIL_MCP_IMAP_ACCOUNTS", JSON.stringify([{ ...desk, from: "Desk Team" }]));
+    const bad = await runDoctor(fakeManager());
+    const check = bad.checks.find((c) => c.name === "IMAP sender address");
+    expect(check?.status).toBe("warn");
+    expect(check?.detail).toContain('entry "Desk": "from" must be one email address');
+    expect(check?.detail).toContain("Threaded drafts for that account are refused");
+  });
+
   it("never renders the string 'undefined' in a failure detail", async () => {
     vi.stubEnv("APPLE_MAIL_MCP_IMAP_USER", "");
     vi.stubEnv(
