@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [2.20.69] - 2026-12-02
+### Changed
+- Dependency bump via Dependabot; committed bundle rebuilt. (automated)
+
 ## [2.20.68] - 2026-12-01
 
 ### Added
