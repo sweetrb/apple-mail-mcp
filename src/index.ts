@@ -138,6 +138,7 @@ import {
 } from "@/services/imapMultiAccount.js";
 import type { Account, SearchDiagnostics, SearchResult } from "@/types.js";
 import { routeMessage } from "@/services/messageRouter.js";
+import { checkDraftForSend, cleanUpDraft, type DraftRevision } from "@/tools/draftCleanup.js";
 import {
   FETCH_ATTACHMENT_TOO_LARGE,
   MAX_FETCH_ATTACHMENT_BASE64_CHARS,
@@ -1581,7 +1582,6 @@ const SMTP_DELIVERY_SCHEMA = {
 };
 
 // --- send-email ---
-
 const COMPOSITION_SCHEMA = z
   .literal("native-editor")
   .optional()
@@ -1642,6 +1642,17 @@ registerTool(
             "Explicit SMTP uses the configured SMTP identity; it does not resolve " +
             "Mail.app account labels. Without SMTP configuration, use AppleScript."
         ),
+      draftId: z
+        .string()
+        .optional()
+        .describe(
+          "The draft this email was written in (its id from list-messages or " +
+            "search-messages in Drafts). An imap: id is checked before sending: it must " +
+            "be a draft with the same subject, or nothing is sent. It is moved to Trash " +
+            "only after SMTP accepted every recipient, a Sent copy was filed and the draft " +
+            "is unchanged. Otherwise, and always for a numeric id or a Mail.app send, the " +
+            "draft is kept and draftError says why."
+        ),
     },
     outputSchema: {
       ok: z.boolean().optional(),
@@ -1654,6 +1665,14 @@ registerTool(
       messageId: z.string().optional(),
       sentCopy: SENT_COPY_SCHEMA,
       sentCopyError: SENT_COPY_ERROR_SCHEMA,
+      draftDeleted: z.boolean().optional(),
+      draftError: z
+        .string()
+        .optional()
+        .describe(
+          "Present only when draftId was given and the draft was kept or its removal is " +
+            "unconfirmed (then draftDeleted is omitted). Never resend because of it."
+        ),
       sentCopyAlreadyFiled: SENT_COPY_ALREADY_FILED_SCHEMA,
     },
   },
@@ -1671,10 +1690,19 @@ registerTool(
       replyTo,
       inReplyTo,
       references,
+      draftId,
     }) => {
       const attachInfo = attachments?.length ? ` with ${attachments.length} attachment(s)` : "";
 
       const attachmentCount = attachments?.length ?? 0;
+
+      // Pinned before the send, so only the revision that existed then can be removed.
+      let revision: DraftRevision | undefined;
+      if (draftId) {
+        const checked = await checkDraftForSend(draftId, subject);
+        if ("refusal" in checked) return errorResponse(checked.refusal);
+        revision = checked.revision;
+      }
 
       // Prefer SMTP when explicitly requested, or automatically when it is
       // configured and no transport was specified — except when a non-email
@@ -1717,6 +1745,7 @@ registerTool(
             ok: false,
             transport: "smtp",
             ...smtpDeliveryFields(result),
+            ...(draftId ? await cleanUpDraft(draftId, revision, result) : {}),
           });
         }
         if (!result.success) {
@@ -1735,6 +1764,7 @@ registerTool(
             : result.sentCopy === false
               ? ` (Sent-folder copy NOT filed: ${result.sentCopyError ?? "unknown error"})`
               : "";
+        const draft = draftId ? await cleanUpDraft(draftId, revision, result) : {};
         const delivery = result.partial
           ? smtpDeliveryNotice(result)
           : `Email sent via SMTP to ${to.join(", ")}`;
@@ -1749,6 +1779,7 @@ registerTool(
           ...(result.sentCopy !== undefined ? { sentCopy: result.sentCopy } : {}),
           ...(result.sentCopyError !== undefined ? { sentCopyError: result.sentCopyError } : {}),
           ...(result.sentCopyAlreadyFiled ? { sentCopyAlreadyFiled: true } : {}),
+          ...draft,
         });
       }
 
@@ -1760,6 +1791,7 @@ registerTool(
         return errorResponse(sent.error ?? "Failed to send email. Check Mail.app configuration.");
       }
 
+      const draft = draftId ? await cleanUpDraft(draftId, revision, undefined) : {};
       return successResponse(
         `Email sent to ${to.join(", ")}${attachInfo}${sent.from ? ` from ${sent.from}` : ""}`,
         {
@@ -1768,6 +1800,7 @@ registerTool(
           attachmentCount,
           transport: "applescript",
           from: sent.from,
+          ...draft,
         }
       );
     },

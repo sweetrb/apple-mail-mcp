@@ -599,6 +599,21 @@ Send a new email immediately.
 }
 ```
 
+##### Deleting the draft after the send (`draftId`)
+
+Pass `draftId` (the id of the draft the message was written in, from `list-messages` or
+`search-messages` on Drafts) to have the draft moved to Trash once the mail has gone out.
+Only an `imap:` id can be removed. It is checked **before** sending: it must name an active
+draft in the account's Drafts mailbox with the same subject, or nothing is sent, and its
+UIDVALIDITY and MIME SHA-256 are pinned. After the send, the draft goes only when SMTP
+accepted every recipient and filed a Sent copy, using the same cleanup as `send-saved-draft`:
+the revision is rechecked under the mailbox lock (server-side MOVE required) and the removal
+is read back. The result carries `draftDeleted: true` only for a verified removal.
+Otherwise `draftError` says why; `draftDeleted` is `false` when the draft was kept and
+omitted when the removal is unconfirmed. A partial or unknown send, a numeric id and a
+Mail.app (AppleScript) send always keep the draft. A failing clean-up never turns a send
+that went out into an error, so do not resend because of it.
+
 ##### Threading headers (`inReplyTo` / `references`)
 
 `send-email` and `create-draft` accept caller-built threading headers (2.20.0, #267) for

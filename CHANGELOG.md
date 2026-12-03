@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.71] - 2026-12-03
+
+### Added
+
+- **`send-email` takes a `draftId` and moves that draft to Trash after the send.** The draft must be given by its `imap:` id to be removed. It is checked before anything is sent (an active draft in the account's Drafts mailbox with the same subject, or nothing is sent) and its UIDVALIDITY and MIME SHA-256 are pinned. It is removed only after SMTP accepted every recipient and filed a Sent copy, through the same helper as `send-saved-draft`: revision rechecked under the mailbox lock, server-side MOVE only, verified readback. `draftDeleted: true` means a verified removal; otherwise `draftError` says why, and `draftDeleted` is omitted when the removal is unconfirmed. A partial or unknown send, a numeric id and a Mail.app send keep the draft. A failing clean-up never turns a send that already went out into an error.
+
 ## [2.20.70] - 2026-12-03
 
 ### Added

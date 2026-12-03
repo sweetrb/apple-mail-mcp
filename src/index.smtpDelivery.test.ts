@@ -8,6 +8,13 @@ const h = vi.hoisted(() => ({
   handlers: new Map<string, (args: Record<string, unknown>) => Promise<CallToolResult>>(),
   schemas: new Map<string, ZodObject>(),
   send: vi.fn(),
+  fetchDraft: vi.fn(),
+  trashDraft: vi.fn(),
+}));
+vi.mock("@/services/imapClient.js", async (original) => ({
+  ...(await original<typeof import("@/services/imapClient.js")>()),
+  imapGetMessageRfc822: h.fetchDraft,
+  imapTrashSavedDraft: h.trashDraft,
 }));
 vi.mock("@modelcontextprotocol/sdk/server/mcp.js", () => ({
   McpServer: class {
@@ -45,7 +52,11 @@ beforeAll(async () => {
     vi.unstubAllEnvs();
   }
 });
-beforeEach(() => h.send.mockReset());
+beforeEach(() => {
+  h.send.mockReset();
+  h.fetchDraft.mockReset();
+  h.trashDraft.mockReset();
+});
 afterEach(() => vi.unstubAllEnvs());
 
 const call = () =>
@@ -161,6 +172,65 @@ describe("registered SMTP delivery contract", () => {
       text: expect.stringContaining("Do not resend to accepted recipients"),
     });
     expect(h.send).toHaveBeenCalledTimes(1);
+  });
+
+  const sendDraft = (subject = "Fixture") => {
+    h.fetchDraft.mockResolvedValue({
+      success: true,
+      acquisition: {
+        sha256: "a".repeat(64),
+        uidValidity: "7",
+        bytes: Buffer.from(`Subject: ${subject}\r\n\r\nbody`),
+      },
+    });
+    return h.handlers.get("send-email")!({
+      to: ["accepted@example.com"],
+      subject: "Fixture",
+      body: "No real message is sent",
+      transport: "smtp",
+      draftId: "imap:draft",
+    });
+  };
+  const complete = {
+    success: true,
+    accepted: ["accepted@example.com"],
+    rejected: [],
+    sentCopy: true,
+  };
+
+  it("sends nothing when draftId names another message", async () => {
+    const result = await sendDraft("Other");
+    expect(result.isError).toBe(true);
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.trashDraft).not.toHaveBeenCalled();
+  });
+
+  it("removes the revision pinned before a complete send", async () => {
+    h.send.mockResolvedValue(complete);
+    h.trashDraft.mockResolvedValue({
+      success: true,
+      removed: true,
+      verification: { verdict: "verified", how: "gone" },
+    });
+    const result = await sendDraft();
+    expect(result.structuredContent).toMatchObject({ ok: true, draftDeleted: true });
+    expect(h.trashDraft).toHaveBeenCalledWith("imap:draft", {
+      sha256: "a".repeat(64),
+      uidValidity: "7",
+    });
+  });
+
+  it.each([
+    ["partial", { ...complete, partial: true, rejected: ["rejected@example.com"] }],
+    ["unknown", { success: false, deliveryUnknown: true }],
+  ])("keeps the draft after a %s send", async (_name, outcome) => {
+    h.send.mockResolvedValue(outcome);
+    const result = await sendDraft();
+    expect(result.structuredContent).toMatchObject({
+      draftDeleted: false,
+      draftError: expect.stringContaining("kept"),
+    });
+    expect(h.trashDraft).not.toHaveBeenCalled();
   });
 
   it("preserves complete rejection as a failed submission", async () => {

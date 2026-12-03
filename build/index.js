@@ -111067,6 +111067,47 @@ async function routeMessage(id, opts) {
   return opts.apple();
 }
 
+// src/tools/draftCleanup.ts
+init_imapClient();
+init_headers();
+async function checkDraftForSend(draftId, subject, fetch = imapGetMessageRfc822) {
+  if (!draftId.startsWith("imap:")) return {};
+  const read = await fetch(draftId, { maxBytes: MAX_RFC822_FILE_BYTES, requireDraftMailbox: true });
+  if (!read.success) return { refusal: `${read.error} Nothing was sent.` };
+  const { bytes, sha256, uidValidity } = read.acquisition;
+  if (!uidValidity || parseHeaderBlock(decodeHeaderBytes(bytes)).subject !== subject) {
+    return {
+      refusal: `draftId "${draftId}" is not a draft with subject "${subject}"; nothing was sent.`
+    };
+  }
+  return { revision: { sha256, uidValidity } };
+}
+function keepReason(revision, smtp) {
+  if (!revision) return "only a draft with an imap: id can be removed safely";
+  if (!smtp) return "a Mail.app send does not report which recipients accepted the message";
+  if (smtp.deliveryUnknown) return "the SMTP outcome is unknown";
+  if (smtp.partial) return "some recipients were rejected";
+  if (!smtp.success || !smtp.accepted?.length || smtp.rejected?.length !== 0)
+    return "acceptance by every recipient is unconfirmed";
+  if (smtp.sentCopy !== true) return "no Sent copy was filed";
+  return void 0;
+}
+async function cleanUpDraft(draftId, revision, smtp, trash = imapTrashSavedDraft) {
+  const reason = keepReason(revision, smtp);
+  if (reason) return { draftDeleted: false, draftError: `The draft was kept: ${reason}.` };
+  try {
+    const removed = await trash(draftId, revision);
+    const verdict = removed.verification;
+    if (removed.removed === true && verdict?.verdict === "verified") return { draftDeleted: true };
+    const why = removed.error ?? (verdict?.verdict === "unverified" ? verdict.why : "Draft removal could not be confirmed.");
+    return { ...removed.removed === false ? { draftDeleted: false } : {}, draftError: why };
+  } catch (error63) {
+    return {
+      draftError: `Draft clean-up failed after the send: ${error63 instanceof Error ? error63.message : String(error63)}`
+    };
+  }
+}
+
 // src/index.ts
 init_attachmentLimits();
 
@@ -112625,6 +112666,9 @@ registerTool(
       ),
       transport: external_exports.enum(["applescript", "smtp"]).optional().describe(
         "Send transport. 'smtp' submits clean MIME directly via SMTP, avoiding the macOS 15+ Mail.app <blockquote> wrapping (issue #12); requires APPLE_MAIL_MCP_SMTP_* env config. 'applescript' sends through Mail.app. If omitted, configured SMTP is used unless account is a Mail.app account label (for example 'Work'), which selects AppleScript. Explicit SMTP uses the configured SMTP identity; it does not resolve Mail.app account labels. Without SMTP configuration, use AppleScript."
+      ),
+      draftId: external_exports.string().optional().describe(
+        "The draft this email was written in (its id from list-messages or search-messages in Drafts). An imap: id is checked before sending: it must be a draft with the same subject, or nothing is sent. It is moved to Trash only after SMTP accepted every recipient, a Sent copy was filed and the draft is unchanged. Otherwise, and always for a numeric id or a Mail.app send, the draft is kept and draftError says why."
       )
     },
     outputSchema: {
@@ -112638,6 +112682,10 @@ registerTool(
       messageId: external_exports.string().optional(),
       sentCopy: SENT_COPY_SCHEMA,
       sentCopyError: SENT_COPY_ERROR_SCHEMA,
+      draftDeleted: external_exports.boolean().optional(),
+      draftError: external_exports.string().optional().describe(
+        "Present only when draftId was given and the draft was kept or its removal is unconfirmed (then draftDeleted is omitted). Never resend because of it."
+      ),
       sentCopyAlreadyFiled: SENT_COPY_ALREADY_FILED_SCHEMA
     }
   },
@@ -112654,10 +112702,17 @@ registerTool(
       composition,
       replyTo,
       inReplyTo,
-      references
+      references,
+      draftId
     }) => {
       const attachInfo = attachments?.length ? ` with ${attachments.length} attachment(s)` : "";
       const attachmentCount = attachments?.length ?? 0;
+      let revision;
+      if (draftId) {
+        const checked = await checkDraftForSend(draftId, subject);
+        if ("refusal" in checked) return errorResponse(checked.refusal);
+        revision = checked.revision;
+      }
       if (composition && transport2 === "smtp") {
         return errorResponse(
           "Native-editor composition uses Mail.app and cannot be combined with SMTP."
@@ -112688,7 +112743,8 @@ registerTool(
           return successResponse(smtpDeliveryNotice(result), {
             ok: false,
             transport: "smtp",
-            ...smtpDeliveryFields(result)
+            ...smtpDeliveryFields(result),
+            ...draftId ? await cleanUpDraft(draftId, revision, result) : {}
           });
         }
         if (!result.success) {
@@ -112700,6 +112756,7 @@ registerTool(
           });
         }
         const copyNote = result.sentCopy === true ? result.sentCopyAlreadyFiled ? " (Sent-folder copy already filed by the server)" : " (Sent-folder copy filed)" : result.sentCopy === false ? ` (Sent-folder copy NOT filed: ${result.sentCopyError ?? "unknown error"})` : "";
+        const draft2 = draftId ? await cleanUpDraft(draftId, revision, result) : {};
         const delivery = result.partial ? smtpDeliveryNotice(result) : `Email sent via SMTP to ${to.join(", ")}`;
         return successResponse(`${delivery}${attachInfo}${copyNote}`, {
           ok: !result.partial,
@@ -112711,13 +112768,15 @@ registerTool(
           ...result.messageId ? { messageId: result.messageId } : {},
           ...result.sentCopy !== void 0 ? { sentCopy: result.sentCopy } : {},
           ...result.sentCopyError !== void 0 ? { sentCopyError: result.sentCopyError } : {},
-          ...result.sentCopyAlreadyFiled ? { sentCopyAlreadyFiled: true } : {}
+          ...result.sentCopyAlreadyFiled ? { sentCopyAlreadyFiled: true } : {},
+          ...draft2
         });
       }
       const sent = composition ? mailManager.sendEmail(to, subject, body, cc, bcc, account, attachments, true) : mailManager.sendEmail(to, subject, body, cc, bcc, account, attachments);
       if (!sent.success) {
         return errorResponse(sent.error ?? "Failed to send email. Check Mail.app configuration.");
       }
+      const draft = draftId ? await cleanUpDraft(draftId, revision, void 0) : {};
       return successResponse(
         `Email sent to ${to.join(", ")}${attachInfo}${sent.from ? ` from ${sent.from}` : ""}`,
         {
@@ -112725,7 +112784,8 @@ registerTool(
           recipients: to,
           attachmentCount,
           transport: "applescript",
-          from: sent.from
+          from: sent.from,
+          ...draft
         }
       );
     },
