@@ -104557,6 +104557,22 @@ function mailboxPathFragment(mailboxVar, outputVar) {
           set _pathParent to _pathNext
         end repeat`;
 }
+function ruleFlushFragment() {
+  return `
+        try
+          if (count of rules) > 0 then
+            set _flushName to name of rule 1
+            set _flushTmp to _flushName & " (saving)"
+            set name of rule 1 to _flushTmp
+            delay 1
+            set name of (first rule whose name is _flushTmp) to _flushName
+          end if
+        on error
+          try
+            set name of (first rule whose name is _flushTmp) to _flushName
+          end try
+        end try`;
+}
 function mailboxLookupFragment(collExpr, path3, outputVar, hintIndex) {
   const safePath = escapeForAppleScript(path3);
   const hint = hintIndex === void 0 ? "" : `
@@ -109213,6 +109229,7 @@ end tell`;
         repeat with r in rules
           if name of r is "${safeName}" then
             set enabled of r to ${enabled}
+${ruleFlushFragment()}
             return "ok"
           end if
         end repeat
@@ -109316,6 +109333,7 @@ ${actionStmts.join("\n")}
         set matches to (every rule whose name is "${safeName}")
         if (count of matches) is 0 then return "error:Rule not found"
         delete (every rule whose name is "${safeName}")
+${ruleFlushFragment()}
         return "ok"
       on error errMsg
         return "error:" & errMsg

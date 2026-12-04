@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.71] - 2026-12-04
+
+### Fixed
+
+- **`enable-rule`, `disable-rule` and `delete-rule` changes now survive a Mail restart.** Mail holds those changes only in memory and writes its rules to disk when some rule's name changes, so a deleted rule came back, and a disabled one was enabled again, after a normal quit or a reboot, while every call had reported success. Each of the three now renames the first remaining rule away and straight back after the change, which makes Mail save. The original name is restored even if the second rename fails, and a failed flush never fails the call. With no rule left (the last one deleted) there is nothing to rename, so that case still depends on Mail's own save. Reported with the exact rename workaround by @marat-y (#400); not verified against live Mail.app in this headless run.
+
 ## [2.20.70] - 2026-12-03
 
 ### Added
