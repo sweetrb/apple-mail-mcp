@@ -1677,6 +1677,33 @@ function mailboxPathFragment(mailboxVar: string, outputVar: string): string {
  * mailbox is checked first, by path, and the full walk runs only when it does
  * not match (the list changed since it was cached).
  */
+/**
+ * AppleScript that forces Mail to write its rules to disk (#400).
+ *
+ * Mail keeps `enabled` flips and rule deletions only in memory and writes the
+ * rules file when some rule's *name* changes, so without this the change is
+ * silently undone on the next Mail quit or reboot. Renames the first surviving
+ * rule away and straight back, restoring the original name even when the
+ * second rename fails. Best-effort: an error here never fails the tool call.
+ * Must run inside a `tell application "Mail"` block, after the change.
+ */
+export function ruleFlushFragment(): string {
+  return `
+        try
+          if (count of rules) > 0 then
+            set _flushName to name of rule 1
+            set _flushTmp to _flushName & " (saving)"
+            set name of rule 1 to _flushTmp
+            delay 1
+            set name of (first rule whose name is _flushTmp) to _flushName
+          end if
+        on error
+          try
+            set name of (first rule whose name is _flushTmp) to _flushName
+          end try
+        end try`;
+}
+
 function mailboxLookupFragment(
   collExpr: string,
   path: string,
@@ -7757,6 +7784,7 @@ end tell`;
         repeat with r in rules
           if name of r is "${safeName}" then
             set enabled of r to ${enabled}
+${ruleFlushFragment()}
             return "ok"
           end if
         end repeat
@@ -7880,6 +7908,7 @@ ${actionStmts.join("\n")}
         set matches to (every rule whose name is "${safeName}")
         if (count of matches) is 0 then return "error:Rule not found"
         delete (every rule whose name is "${safeName}")
+${ruleFlushFragment()}
         return "ok"
       on error errMsg
         return "error:" & errMsg
