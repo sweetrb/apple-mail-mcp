@@ -64,6 +64,14 @@ overrides:
   # Reached via @modelcontextprotocol/sdk -> express, the HTTP transport this
   # stdio server never enters. Two-sided range, never an exact pin (see fast-uri).
   body-parser: ">=2.4.0 <3"
+  # GHSA-ghv9-86vm-4v8m (critical) + GHSA-m6qr-m48x-3xhh (high) +
+  # GHSA-w3gc-668g-rf8f (high), all fixed in 7.1.1; floored on 7.1.2 (published
+  # 2026-11-29, past the 7-day minimumReleaseAge soak above on 2026-12-06 -- no
+  # minimumReleaseAgeExclude was used). Reached via @modelcontextprotocol/sdk
+  # (its stdio CLIENT transport, which this server never imports) and dev-only via
+  # eslint. Two-sided per-major range per the fast-uri precedent -- 8.x is a
+  # separate major and is deliberately excluded.
+  cross-spawn: ">=7.1.2 <8"
   # GHSA-mh99-v99m-4gvg: floor each brace-expansion major independently on its
   # own complete (sequence-bounded) release. The bounds must be two-sided —
   # a bare "<5.0.9" also matches 1.1.18 and 2.1.4 under semver and would drag

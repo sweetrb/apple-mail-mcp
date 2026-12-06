@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.72] - 2026-12-06
+
+### Security
+
+- **cross-spawn floored at `>=7.1.2 <8`** for GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh (high) and GHSA-w3gc-668g-rf8f (high), all fixed in 7.1.1; the tree held 7.0.6. Reached via `@modelcontextprotocol/sdk` (its stdio client transport, which this server does not import, so cross-spawn is absent from `build/`) and dev-only via eslint. 7.1.2 had cleared the 7-day `minimumReleaseAge` soak; no carve-out was used. Two-sided range, so it stays on the 7.x major.
+
 ## [2.20.71] - 2026-12-04
 
 ### Fixed
