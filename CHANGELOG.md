@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+## [2.20.73] - 2026-12-06
+
+### Fixed
+
+- **`list-messages` / `search-messages` (and `get-thread` with a `mailbox`)
+  scoped to a Gmail account's `INBOX` read "[Gmail]/Important" + "[Gmail]/All
+  Mail" instead.** The Gmail virtual-INBOX redirect assumed Mail.app's literal
+  Gmail INBOX is an empty shell. It is not: on three Gmail-host accounts the
+  literal INBOX held 37, 78 and 2 messages, while `list-messages` returned 500
+  rows (the limit), all from Important, for the first two. Each returned id was
+  also recorded as living in Important/All Mail, so a following move acted on
+  that copy. `INBOX` now means the literal INBOX on every account, matching
+  `get-unread-count` (2.8.15). The literal INBOX is Mail's local copy and can
+  lag the server. `get-mail-stats`' recent counts still scan All Mail on Gmail
+  hosts.
+
 ## [2.20.72] - 2026-12-06
 
 ### Security
