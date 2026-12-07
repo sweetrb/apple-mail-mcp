@@ -3484,7 +3484,8 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
 
       // INBOX means the literal INBOX, Gmail included. An earlier redirect to
       // the "All Mail"/"Important" set assumed a Gmail INBOX is an empty shell;
-      // it is not, and the redirect returned archived/sent mail as inbox mail.
+      // it is not, and the redirect returned Important/All Mail contents as
+      // inbox mail.
       searchCommand = `
       ${dateSetup}set outputText to ""
       set _timedOut to false

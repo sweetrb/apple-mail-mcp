@@ -119,12 +119,11 @@ beforeEach(() => {
 
 /*
  * The receiving-set redirect (INBOX -> All Mail + Important) assumed a Gmail
- * account's literal INBOX is an empty shell. It is not: on the reporting
- * machine (2026-11-17) Mail.app's INBOX for two Gmail accounts held 152 and 21
- * real messages. The redirect returned All Mail/Important contents instead —
- * archived and sent mail included — and recorded each id's location as
- * "All Mail"/"Important", so a later move acted on that label copy and left
- * the INBOX copy where it was. INBOX now means the literal INBOX everywhere.
+ * account's literal INBOX is an empty shell. It is not: on three Gmail-host
+ * accounts Mail.app's literal INBOX held 37, 78 and 2 messages. The redirect
+ * returned Important/All Mail contents instead and recorded each id's location
+ * as "Important"/"All Mail", so a later move acted on that copy. INBOX now
+ * means the literal INBOX everywhere.
  */
 describe("Gmail INBOX-scoped search returns the literal INBOX", () => {
   it("binds the INBOX mailbox directly, with no All Mail / Important iteration", () => {
