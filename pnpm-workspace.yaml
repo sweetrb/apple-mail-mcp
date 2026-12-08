@@ -43,8 +43,10 @@ overrides:
   # in 11.0.7) and GHSA-c859-jr93-m5j4 (moderate, fixed in 11.0.8). 11.0.9 is
   # past the 7-day soak; 11.0.10 (published 2026-11-30) is not, so the floor
   # stops at 11.0.9 and no minimumReleaseAgeExclude carve-out is used.
-  "minimatch@>=3.0.0 <4": ">=11.0.9 <12"
-  "minimatch@>=10.0.0 <11": ">=11.0.9 <12"
+  # 2026-12-08: floor raised to 11.0.10 for GHSA-3924-r96c-gp9w (low); 11.0.11
+  # (published 2026-12-07) is still inside the soak, so the floor stops at 11.0.10.
+  "minimatch@>=3.0.0 <4": ">=11.0.10 <12"
+  "minimatch@>=10.0.0 <11": ">=11.0.10 <12"
   # GHSA-rmxm-3fg6-px4f (moderate): serveStatic double-decode, fixed in 2.1.3
   # (published 2026-09-29, past the 7-day soak). This was an EXACT pin
   # (`2.0.10`), which is a ceiling: it held the tree on the vulnerable version

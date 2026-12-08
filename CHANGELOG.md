@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.73] - 2026-12-08
+
+### Security
+
+- **minimatch floor raised to `>=11.0.10 <12`** (both the 3.x and 10.x override keys) for GHSA-3924-r96c-gp9w (low, proto key bypasses cache-key weighting in the shared matcher cache; Dependabot alert #56), fixed in 11.0.10. Dev-only install-tree fix: minimatch is reached via eslint and typescript-eslint and is not in the shipped bundle, so `build/` is byte-identical. 11.0.11 (published 2026-12-07) is still inside the 7-day `minimumReleaseAge` soak, so the floor stops at 11.0.10; no carve-out was used.
+
 ## [2.20.72] - 2026-12-06
 
 ### Security
