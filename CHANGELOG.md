@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.76] - 2026-12-10
+
+### Fixed
+
+- **`composition: "native-editor"` with `attachments` saved or sent a message with an empty body, and reported success.** The native path pasted the prose into Mail's editor and then added the files with AppleScript's `make new attachment`. Mail rebuilds the body from its scripting model when an attachment is added that way, and that model does not hold what the editor shows: for a reply opened with `reply ... with opening window` the scripting `content` is empty while the editor shows the quoted original. The body was therefore replaced by the attachments alone. On the reporting Mac (macOS 27.2.1, Mail 16.0, Exchange) a reply editor of 82 accessibility elements dropped to 3 for every placement tried (`after the last paragraph`, `after the last character`, inside `content`, no location), and the saved drafts of a reply and of a new message both held the attachments and a 2-character body. The tool answered `Reply saved as draft with 2 attachment(s)`. Attachments are now pasted into the verified editor instead: a second run of the native bridge puts the authorized files on the clipboard as file URLs with the same ownership token and transient markers as the prose, moves to the end of the body with Cmd+Down, pastes once, and waits up to five seconds for one new element per file, described by its name, after everything that was already in the editor. A missing file, or an editor that lost content, fails with a new `attachment` error before anything is saved or sent. The same reply with two PDFs is now saved with its prose, its quoted original and both files, and a new message with a PDF, an image and an inline text file keeps its prose and all three. Regression coverage in `src/services/nativeMailComposer.test.ts` and `src/services/appleMailManager.nativeComposer.test.ts`, which also asserts that no script on the native path contains `make new attachment`. Fixes #408.
+
 ## [2.20.75] - 2026-12-09
 ### Changed
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)

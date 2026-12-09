@@ -8,8 +8,11 @@ import {
   NATIVE_BODY_NODE_BUDGET,
   NATIVE_EDITOR_TIMEOUT_MAX_MS,
   NATIVE_EDITOR_TIMEOUT_MS,
+  NATIVE_EDITOR_TIMEOUT_PER_FILE_MS,
   NATIVE_EDITOR_TIMEOUT_PER_LINE_MS,
+  attachNativeFiles,
   insertNativeAuthoredBody,
+  nativeAttachTimeoutMs,
   nativeEditorPreflight,
   nativeEditorTimeoutMs,
   renderNativeAuthoredBody,
@@ -206,7 +209,8 @@ describe("native editor process contract (no live UI)", () => {
     expect(script).toContain("item.dataForType(type)");
     expect(script).toContain(`readBody(body, ${NATIVE_BODY_NODE_BUDGET}, null)`);
     expect(script).toContain("verifyReadback(body, before, input.body)");
-    expect(script.match(/events\.keyCode\(9,/g)).toHaveLength(1);
+    // One paste per operation: the prose, and the attachments.
+    expect(script.match(/events\.keyCode\(9,/g)).toHaveLength(2);
     expect(script).not.toMatch(/\.send\(|set content|keyCode\(48|click\(\{/);
   });
 
@@ -1008,6 +1012,166 @@ describe("native editor work is bounded by the authored prose, not the quoted hi
       expect(log).toHaveBeenCalledOnce();
       expect(log.mock.calls[0][0]).toMatch(
         /^\[nativeEditor\] timed out in \d+ms: identity@12 target-window@80 readback@9041$/
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+// Mail's scripting interface discards the editor's content when it adds an
+// attachment, so files are pasted into the verified editor instead. These tests
+// cover the request the bridge accepts and the check that the files arrived.
+describe("native editor attachments are pasted into the editor and verified there", () => {
+  const request = {
+    messageId: 42,
+    markerSubject: "native-compose-unique-marker",
+    expectedSender: "owner@example.com",
+    paths: ["/Users/me/Documents/report.pdf", "/Users/me/Pictures/chart.png"],
+  };
+  const script = () => {
+    nativeEditorPreflight();
+    return h.run.mock.calls[0][1][3] as string;
+  };
+  const landed = (elements: { AXDescription?: unknown }[], before: number, paths: string[]) => {
+    const source = script();
+    const logic = source.slice(
+      source.indexOf("function baseName"),
+      source.indexOf("function address")
+    );
+    return runInNewContext(`${logic};attachmentsLanded(elements, before, paths)`, {
+      attr: (element: Record<string, unknown>, name: string) => element[name] ?? null,
+      elements,
+      before,
+      paths,
+    });
+  };
+  const old = Array.from({ length: 5 }, () => ({}));
+  const button = (name: string) => ({ AXDescription: `${name}, 232 KB` });
+
+  it("sends only identity, paths and a recovery token, on stdin", () => {
+    expect(attachNativeFiles(request)).toEqual({ success: true });
+    const [command, args, options] = h.run.mock.calls[0];
+    expect(command).toBe("/usr/bin/osascript");
+    expect(args.join(" ")).not.toContain("report.pdf");
+    const payload = JSON.parse(options.input);
+    expect(payload).toMatchObject({ ...request, operation: "attach" });
+    expect(payload.recoveryToken).toMatch(/^[0-9a-f-]{36}$/);
+    expect(payload).not.toHaveProperty("body");
+    expect(payload).not.toHaveProperty("html");
+    expect(options.timeout).toBe(NATIVE_EDITOR_TIMEOUT_MS + 2 * NATIVE_EDITOR_TIMEOUT_PER_FILE_MS);
+  });
+
+  it("scales the time limit with the number of files, up to the ceiling", () => {
+    expect(nativeAttachTimeoutMs(0)).toBe(NATIVE_EDITOR_TIMEOUT_MS);
+    expect(nativeAttachTimeoutMs(Number.NaN)).toBe(NATIVE_EDITOR_TIMEOUT_MS);
+    expect(nativeAttachTimeoutMs(3)).toBe(
+      NATIVE_EDITOR_TIMEOUT_MS + 3 * NATIVE_EDITOR_TIMEOUT_PER_FILE_MS
+    );
+    expect(nativeAttachTimeoutMs(10_000)).toBe(NATIVE_EDITOR_TIMEOUT_MAX_MS);
+  });
+
+  it.each([
+    ["no paths", { paths: [] }],
+    ["a relative path", { paths: ["report.pdf"] }],
+    ["a directory path", { paths: ["/Users/me/Documents/"] }],
+    ["a path with a line break", { paths: ["/Users/me/a\nb.pdf"] }],
+    ["a path with a NUL", { paths: ["/Users/me/a\0b.pdf"] }],
+    ["a non-string path", { paths: [7 as unknown as string] }],
+    ["a missing message id", { messageId: -1 }],
+    ["an empty marker", { markerSubject: "" }],
+    ["an empty sender", { expectedSender: "" }],
+  ])("refuses %s without starting the bridge", (_label, change) => {
+    expect(attachNativeFiles({ ...request, ...change }).success).toBe(false);
+    expect(h.run).not.toHaveBeenCalled();
+  });
+
+  it("keeps the attach branch free of prose, scripting attachments and a second paste", () => {
+    const source = script();
+    const branch = source.slice(
+      source.indexOf("function attachFiles() {"),
+      source.indexOf("// The parent owns restoration")
+    );
+    expect(source).toContain("if (input.operation === 'attach') { attachFiles(); return; }");
+    expect(source.indexOf("{ attachFiles(); return; }")).toBeLessThan(
+      source.indexOf("if (!normalized(input.body)) return;")
+    );
+    expect(branch).toContain("snapshotClipboard(pasteboard, input.recoveryToken)");
+    expect(branch).toContain("org.apple-mail-mcp.native-composition");
+    expect(branch).toContain("org.nspasteboard.TransientType");
+    // Cmd+Down, then exactly one Cmd+V, each behind a focus check.
+    expect(branch.match(/events\.keyCode\(125, /g)).toHaveLength(1);
+    expect(branch.match(/events\.keyCode\(9, /g)).toHaveLength(1);
+    expect(branch.indexOf("checkFocus();")).toBeLessThan(branch.indexOf("events.keyCode(125"));
+    expect(branch.indexOf("events.keyCode(9, ")).toBeLessThan(branch.indexOf("fail('attachment')"));
+    expect(branch).not.toMatch(/input\.body|input\.html|keyCode\(126/);
+    expect(source).not.toMatch(/make new attachment|mailAttachments|\.send\(/);
+  });
+
+  it("accepts files that arrived as buttons or images after the existing elements", () => {
+    const paths = request.paths;
+    expect(landed([...old, button("report.pdf"), button("chart.png")], 5, paths)).toBe(true);
+    // An image is described by its bare name and brings a control of its own.
+    expect(
+      landed([...old, { AXDescription: "chart.png" }, {}, button("report.pdf")], 5, paths)
+    ).toBe(true);
+    // Order does not matter, and Unicode names compare in NFC.
+    expect(
+      landed([...old, button("re\u0301sume\u0301.pdf")], 5, ["/tmp/r\u00e9sum\u00e9.pdf"])
+    ).toBe(true);
+  });
+
+  it.each([
+    ["nothing was added", [...old]],
+    ["only one of two files arrived", [...old, button("report.pdf")]],
+    [
+      "the editor lost content while the files arrived",
+      [{}, button("report.pdf"), button("chart.png")],
+    ],
+    ["another file arrived instead", [...old, button("report.pdf"), button("other.png")]],
+    [
+      "a longer name merely starts with the wanted one",
+      [...old, button("report.pdf"), button("chart.png.exe")],
+    ],
+    ["one element is offered for two files", [...old, button("report.pdf"), {}]],
+    [
+      "far more elements appeared than attachments can explain",
+      [
+        ...old,
+        ...Array.from({ length: 40 }, () => ({})),
+        button("report.pdf"),
+        button("chart.png"),
+      ],
+    ],
+  ])("rejects the result when %s", (_label, elements) => {
+    expect(landed(elements, 5, request.paths)).toBe(false);
+  });
+
+  it("matches two files of the same name only with two elements", () => {
+    const twice = ["/a/note.txt", "/b/note.txt"];
+    expect(landed([...old, button("note.txt")], 5, twice)).toBe(false);
+    expect(landed([...old, button("note.txt"), button("note.txt")], 5, twice)).toBe(true);
+  });
+
+  it("does not count an attachment that was already in the editor", () => {
+    expect(landed([...old, button("report.pdf")], 6, ["/x/report.pdf"])).toBe(false);
+  });
+
+  it("reports an unverified attachment with its stage and logs the timeline", () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      h.run.mockReturnValue({
+        status: 0,
+        stdout: '{"success":false,"code":"attachment","stage":"attachment-readback"}',
+        stderr: "NATIVE_STAGE:attachment-paste@4263\nNATIVE_STAGE:attachment-readback@4265",
+      });
+      const result = attachNativeFiles(request);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("could not verify the attachments");
+      expect(result.error).toContain("[stage=attachment-readback]");
+      expect(result.error).not.toContain("report.pdf");
+      expect(log.mock.calls[0][0]).toMatch(
+        /^\[nativeEditor\] finished in \d+ms: attachment-paste@4263 attachment-readback@4265$/
       );
     } finally {
       log.mockRestore();

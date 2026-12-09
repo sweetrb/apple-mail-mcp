@@ -65,7 +65,11 @@ import {
   MAX_FETCH_ATTACHMENT_BYTES,
 } from "@/utils/attachmentLimits.js";
 import { extractAddress, pickSenderAddress, senderGuardScript } from "@/utils/senderAccount.js";
-import { nativeEditorPreflight, insertNativeAuthoredBody } from "@/services/nativeMailComposer.js";
+import {
+  nativeEditorPreflight,
+  insertNativeAuthoredBody,
+  attachNativeFiles,
+} from "@/services/nativeMailComposer.js";
 import {
   ATTACHMENT_SAVE_ROOTS_ENV,
   isProtectedSaveTarget,
@@ -4902,15 +4906,10 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
     // Materialize and policy-check every attachment before creating any compose.
     const mat = materializeAttachments(attachments);
     try {
-      const appendCommands = buildAttachmentCommands(mat.paths);
-      const attachmentCommands = mat.paths.length
-        ? `set _nativeExpectedAttachments to (count of attachments of content of _nativeMessage) + ${mat.paths.length}
-          tell _nativeMessage
-            ${appendCommands}
-          end tell
-          ${attachmentSettleBlock("_nativeMessage", mat.paths.length).replace(`attachCount >= ${mat.paths.length}`, "attachCount >= _nativeExpectedAttachments")}
-          if attachCount < _nativeExpectedAttachments then error "Native attachments did not finish loading; compose retained."`
-        : "";
+      // Authorized, canonical paths. They are pasted into the editor after the
+      // prose: Mail's scripting `make new attachment` rebuilds the body from a
+      // model that lacks what the editor shows, discarding prose and quotation.
+      const attachmentPaths = mat.paths.map((filePath) => resolveAttachmentReadPath(filePath));
       const marker = `MCP Native ${randomUUID()}`;
       const endMarker = `:native-end:${randomUUID()}`;
       const safeMarker = escapeForAppleScript(marker);
@@ -4984,6 +4983,15 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
         expectedSender,
       });
       if (!inserted.success) return inserted;
+      if (attachmentPaths.length) {
+        const attached = attachNativeFiles({
+          messageId,
+          markerSubject: marker,
+          expectedSender,
+          paths: attachmentPaths,
+        });
+        if (!attached.success) return attached;
+      }
 
       const guard = `set _nativeMatches to (every outgoing message whose id is ${messageId})
         if (count of _nativeMatches) is not 1 then error "Native compose identity changed; nothing finalized."
@@ -4996,8 +5004,6 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
       const finalized = executeAppleScript(
         buildAppLevelScript(`try
         ${guard}
-        ${attachmentCommands}
-        ${mat.paths.length ? guard : ""}
         set subject of _nativeMessage to (${nativeTextLiteral(originalSubject)})
         ${mode === "send" ? 'set _nativeSent to send _nativeMessage\nif _nativeSent is not true then error "Mail did not accept the native send; inspect the compose before retrying."' : draftSaveBlock("_nativeMessage")}
         return "native-finalized"
