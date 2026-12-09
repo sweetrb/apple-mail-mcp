@@ -101423,6 +101423,17 @@ function recoverNativeClipboard(output2, token) {
 
 // src/services/nativeMailComposer.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
+var NATIVE_BODY_NODE_BUDGET = 40;
+var NATIVE_EDITOR_TIMEOUT_MS = 15e3;
+var NATIVE_EDITOR_TIMEOUT_PER_LINE_MS = 200;
+var NATIVE_EDITOR_TIMEOUT_MAX_MS = 6e4;
+function nativeEditorTimeoutMs(lines) {
+  const extra = Number.isSafeInteger(lines) && lines > 0 ? lines : 0;
+  return Math.min(
+    NATIVE_EDITOR_TIMEOUT_MAX_MS,
+    NATIVE_EDITOR_TIMEOUT_MS + NATIVE_EDITOR_TIMEOUT_PER_LINE_MS * extra
+  );
+}
 function renderNativeAuthoredBody(body) {
   const entities = {
     "&": "&amp;",
@@ -101440,8 +101451,9 @@ ObjC.import('AppKit');
 ObjC.import('ApplicationServices');
 ObjC.import('CoreServices');
 ObjC.bindFunction('AEDeterminePermissionToAutomateTarget', ['int', ['void *', 'unsigned int', 'unsigned int', 'bool']]);
-var currentStage = 'startup', focusFailure = null, targetFailure = null;
-function stage(value) { currentStage = value; console.log('NATIVE_STAGE:' + value); }
+var currentStage = 'startup', focusFailure = null, targetFailure = null, startedAt = Date.now();
+// The offset is milliseconds since startup: fixed stage names and integers only.
+function stage(value) { currentStage = value; console.log('NATIVE_STAGE:' + value + '@' + (Date.now() - startedAt)); }
 function emit(record) {
   var data = $(JSON.stringify(record) + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
   $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
@@ -101477,12 +101489,17 @@ function preflight() {
 function attr(element, name) {
   try { return element.attributes.byName(name).value(); } catch (_) { return null; }
 }
-function descendants(root) {
+// Every accessibility read is an Apple Event, and a reply's quoted history can
+// hold hundreds of nodes. Walking it made the cost of one composition grow with
+// the size of the original message until the bridge timed out. A web area is
+// therefore returned as a leaf: its contents are never walked to find it.
+function composerElements(root) {
   var result = [], pending = [root];
   while (pending.length) {
-    var element = pending.shift();
-    result.push(element);
+    var element = pending.shift(), role = attr(element, 'AXRole');
+    result.push({element: element, role: role});
     if (result.length > 2000) fail('target');
+    if (role === 'AXWebArea') continue;
     try { pending = pending.concat(element.uiElements()); } catch (_) {}
   }
   return result;
@@ -101501,22 +101518,22 @@ function findMarkedComposer(process, input, checkMessage) {
     if (windows.length !== 1) {
       targetFailure = windows.length === 0 ? 'window-missing' : 'window-ambiguous';
     } else {
-      var window = windows[0], elements = descendants(window);
-      var subjects = elements.filter(function (element) {
-        return attr(element, 'AXIdentifier') === 'Mail.subjectField' &&
-          attr(element, 'AXValue') === input.markerSubject;
+      var window = windows[0], entries = composerElements(window);
+      var subjects = entries.filter(function (entry) {
+        return attr(entry.element, 'AXIdentifier') === 'Mail.subjectField' &&
+          attr(entry.element, 'AXValue') === input.markerSubject;
       });
       if (subjects.length !== 1) {
         targetFailure = subjects.length === 0 ? 'subject-missing' : 'subject-ambiguous';
       } else {
         stage('target-body');
-        var bodies = elements.filter(function (element) {
-          return attr(element, 'AXRole') === 'AXWebArea' &&
-            attr(element, 'AXDescription') === 'message body';
+        var bodies = entries.filter(function (entry) {
+          return entry.role === 'AXWebArea' &&
+            attr(entry.element, 'AXDescription') === 'message body';
         });
         if (bodies.length === 1) {
           targetFailure = null;
-          return {window: window, subject: subjects[0], body: bodies[0]};
+          return {window: window, subject: subjects[0].element, body: bodies[0].element};
         }
         targetFailure = bodies.length === 0 ? 'body-missing' : 'body-ambiguous';
       }
@@ -101531,17 +101548,53 @@ function verifiedInsertion(before, after, authored) {
   return added.length > 0 && newText.length > oldText.length &&
     newText === normalized(added + '\n' + oldText);
 }
-function bodyText(body) {
+// For a body too large to read whole: the editor must now start with exactly
+// the authored prose, followed at a node boundary by the unchanged head of what
+// was there before. Cmd+Up collapses the selection to the start of the body, so
+// a paste cannot replace content beyond that head.
+function verifiedHead(beforeHead, afterHead, authored) {
+  var added = normalized(authored), newText = normalized(afterHead);
+  var expected = normalized(added + '\n' + normalized(beforeHead));
+  return added.length > 0 && (newText === expected || newText.indexOf(expected + ' ') === 0);
+}
+// Editor text in document order, reading at most nodeBudget nodes. complete
+// says the whole body was read. With wantChars the read also stops once that
+// much normalized text is in hand. A static text is a leaf and is not expanded.
+function readBody(body, nodeBudget, wantChars) {
   var direct = attr(body, 'AXValue');
-  if (typeof direct === 'string' && direct.length) return direct;
-  return descendants(body).filter(function (element) {
-    var role = attr(element, 'AXRole');
-    return role === 'AXStaticText' || role === 'AXTextArea';
-  }).map(function (element) {
-    var value = attr(element, 'AXValue');
-    if (typeof value !== 'string') fail('readback');
-    return value;
-  }).join('\n');
+  if (typeof direct === 'string' && direct.length) return {text: direct, complete: true, visited: 1};
+  var parts = [], visited = 0, stack = [body];
+  while (stack.length) {
+    if (visited >= nodeBudget) return {text: parts.join('\n'), complete: false, visited: visited};
+    var element = stack.pop(), role = attr(element, 'AXRole');
+    visited++;
+    if (role === 'AXStaticText' || role === 'AXTextArea') {
+      var value = attr(element, 'AXValue');
+      if (typeof value !== 'string') fail('readback');
+      parts.push(value);
+      if (wantChars !== null && normalized(parts.join('\n')).length >= wantChars) {
+        return {text: parts.join('\n'), complete: false, visited: visited};
+      }
+      if (role === 'AXStaticText') continue;
+    }
+    var children = [];
+    try { children = element.uiElements(); } catch (_) {}
+    for (var i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return {text: parts.join('\n'), complete: true, visited: visited};
+}
+// Read the body after the paste and compare it with what was read before.
+// A body read whole before the paste is read whole again and must match
+// exactly. Otherwise only its head was read, and the head must match.
+function verifyReadback(body, before, authored) {
+  var lines = String(authored).split('\n').length, allowance = 8 * lines + 40;
+  if (before.complete) {
+    var whole = readBody(body, before.visited + allowance, null);
+    return whole.complete && verifiedInsertion(before.text, whole.text, authored);
+  }
+  var want = normalized(normalized(authored) + '\n' + normalized(before.text)).length + 1;
+  var head = readBody(body, before.visited + allowance, want);
+  return verifiedHead(before.text, head.text, authored);
 }
 function address(value) {
   var text = String(value).trim(), match = text.match(/<([^<>]+)>$/);
@@ -101644,7 +101697,8 @@ function main(input) {
   }
   checkFocus();
   if (!normalized(input.body)) return;
-  var beforeText = bodyText(body);
+  stage('body-snapshot');
+  var before = readBody(body, ${NATIVE_BODY_NODE_BUDGET}, null);
   stage('clipboard-snapshot');
   var clipboard = $.NSPasteboard.generalPasteboard;
   var recovery = snapshotClipboard(clipboard, input.recoveryToken);
@@ -101682,7 +101736,7 @@ function main(input) {
     stage('readback');
     checkFocus();
     if (Number(clipboard.changeCount) !== ownedCount) fail('clipboard');
-    if (!verifiedInsertion(beforeText, bodyText(body), input.body)) fail('readback');
+    if (!verifyReadback(body, before, input.body)) fail('readback');
   }
   // The parent owns restoration, including after a timeout. A child cannot
   // safely recover from being killed halfway through its own restoration.
@@ -101712,27 +101766,55 @@ var ERRORS = {
   readback: "Native Mail composition could not verify the inserted prose; nothing was sent.",
   bridge: "Native Mail composition failed; nothing was sent. Inspect the marked draft and clipboard before retrying."
 };
-function runNativeEditor(payload) {
+var NATIVE_STAGES = [
+  "startup",
+  "preflight",
+  "identity",
+  "target-window",
+  "target-body",
+  "focus",
+  "body-snapshot",
+  "clipboard-snapshot",
+  "clipboard-write",
+  "pre-cmd-up",
+  "post-cmd-up",
+  "paste",
+  "readback",
+  "clipboard-restore"
+];
+function logStageTimeline(stderr, outcome, elapsedMs) {
+  const timeline = [...stderr.matchAll(/NATIVE_STAGE:([a-z-]+)@(\d{1,7})(?!\d)/g)].filter((match) => NATIVE_STAGES.includes(match[1])).map((match) => `${match[1]}@${match[2]}`).join(" ");
+  if (timeline) console.error(`[nativeEditor] ${outcome} in ${elapsedMs}ms: ${timeline}`);
+}
+function runNativeEditor(payload, lines = 0) {
   try {
+    const started = Date.now();
     const result = spawnSync3(
       "/usr/bin/osascript",
       ["-l", "JavaScript", "-e", NATIVE_EDITOR_SCRIPT],
       {
         input: JSON.stringify(payload),
         encoding: "utf8",
-        timeout: 15e3,
+        timeout: nativeEditorTimeoutMs(lines),
         killSignal: "SIGKILL",
         maxBuffer: MAX_NATIVE_EDITOR_OUTPUT_BYTES,
         stdio: ["pipe", "pipe", "pipe"]
       }
     );
+    const timedOut = !!result.error && "code" in result.error && result.error.code === "ETIMEDOUT";
+    if (payload.operation === "insert") {
+      logStageTimeline(
+        result.stderr ?? "",
+        timedOut ? "timed out" : result.error || result.status !== 0 ? "failed" : "finished",
+        Date.now() - started
+      );
+    }
     if (!recoverNativeClipboard(result.stdout ?? "", payload.recoveryToken)) {
       return { success: false, error: ERRORS.restore };
     }
     if (result.error || result.status !== 0) {
       const stages = [...(result.stderr ?? "").matchAll(/NATIVE_STAGE:([a-z-]+)/g)];
       const stage = stages.at(-1)?.[1];
-      const timedOut = result.error && "code" in result.error && result.error.code === "ETIMEDOUT";
       return {
         success: false,
         error: ERRORS.bridge + diagnostic(stage, timedOut ? "timeout" : void 0)
@@ -101748,22 +101830,7 @@ function runNativeEditor(payload) {
   }
 }
 function diagnostic(stage, runtime, focus, target) {
-  const stages = [
-    "startup",
-    "preflight",
-    "identity",
-    "target-window",
-    "target-body",
-    "focus",
-    "clipboard-snapshot",
-    "clipboard-write",
-    "pre-cmd-up",
-    "post-cmd-up",
-    "paste",
-    "readback",
-    "clipboard-restore"
-  ];
-  if (typeof stage !== "string" || !stages.includes(stage)) return "";
+  if (typeof stage !== "string" || !NATIVE_STAGES.includes(stage)) return "";
   const detail = runtime === "timeout" || typeof runtime === "number" && Number.isInteger(runtime) ? `; runtime=${runtime}` : "";
   const focusDetail = typeof focus === "string" && [
     "foreground",
@@ -101795,13 +101862,16 @@ function insertNativeAuthoredBody(input2) {
     return { success: false, error: ERRORS.identity };
   }
   const body = input2.body.normalize("NFC").replace(/\r\n?/g, "\n");
-  return runNativeEditor({
-    ...input2,
-    body,
-    recoveryToken: randomUUID2(),
-    operation: "insert",
-    html: renderNativeAuthoredBody(body)
-  });
+  return runNativeEditor(
+    {
+      ...input2,
+      body,
+      recoveryToken: randomUUID2(),
+      operation: "insert",
+      html: renderNativeAuthoredBody(body)
+    },
+    body.split("\n").length
+  );
 }
 
 // src/services/appleMailManager.ts

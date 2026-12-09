@@ -64,6 +64,19 @@ body focus. The sender, subject, and recipients are checked again before saving
 or sending. The temporary subject is then restored. Clipboard contents are
 restored unless another application has changed them in the meantime.
 
+After the paste the server reads the editor back before it saves or sends. A
+body small enough to read whole (a new message, with or without a signature) is
+compared exactly: the authored prose, then everything that was there before,
+unchanged. A reply or forward that quotes a long message is not read whole,
+because every accessibility read is a separate Apple Event and the cost grew
+with the size of the quoted history until the operation timed out. For such a
+body the server checks that the editor now starts with exactly the authored
+prose, followed by the unchanged beginning of what was there before. The paste
+goes to the start of the body, so it cannot replace content further down. The
+time limit of one composition is 15 seconds plus 200 ms per authored line, up
+to 60 seconds. Each insertion writes one line to the server's stderr with the
+stage names and their millisecond offsets, and nothing else.
+
 Drafts close only after Mail confirms a new stored draft ID for the restored
 subject. If confirmation does not arrive within ten seconds, the operation
 reports failure and leaves the composer open rather than risking a lost draft.

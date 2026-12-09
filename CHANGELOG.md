@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.74] - 2026-12-08
+
+### Fixed
+
+- **`composition: "native-editor"` timed out on a reply to an ordinary email.** Every accessibility read the native bridge makes is a separate Apple Event, measured at about 18 ms each on the reporting Mac (macOS 27, Mail with an Exchange account). The bridge walked the whole compose window to find the editor, quoted original included, then read the whole body before the paste and again after it, several reads per element. A reply's editor holds the quoted original, so the work grew with that message while the subprocess had a fixed 15 seconds. A reply to a business email whose quoted body was only 96 accessibility elements failed every time with `[stage=readback; runtime=timeout]`. The prose had already been pasted correctly; only the verification ran out of time, and each attempt left a composer behind under its temporary `MCP Native ...` subject with no attachments. The bridge now treats a web area as a leaf while it looks for the editor, so the quoted history is never walked to find it. The body is read in document order within a budget of 40 nodes. A body that fits (a new message, with or without a signature) is still read whole and compared exactly, as before. A larger one is verified by its head: the editor must start with exactly the authored prose, followed at a node boundary by the unchanged beginning of what was there before. Cmd+Up collapses the selection to the start of the body before the paste, so a paste cannot replace content beyond that head. Because each authored line is read back, the time limit is now 15 seconds plus 200 ms per authored line, capped at 60 seconds. The same reply now completes with 401 reads in 8.2 seconds and saves its draft with both attachments. Each insertion also writes one line to stderr with the stage names and their millisecond offsets (fixed names and integers only), since a timeout was reported by its last stage alone, which says where the budget ran out but not which stage spent it. Fixes #406. Regression coverage in `src/services/nativeMailComposer.test.ts` runs the production helpers against a fake accessibility tree and asserts that the number of reads is the same for a 500-line and a 5,000-line quoted message.
+
 ## [2.20.73] - 2026-12-08
 
 ### Security
