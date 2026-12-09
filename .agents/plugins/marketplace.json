@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "apple-mail",
-      "version": "2.20.74",
+      "version": "2.20.75",
       "source": {
         "source": "local",
         "path": "./codex"
