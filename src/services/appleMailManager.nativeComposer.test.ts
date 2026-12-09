@@ -332,12 +332,14 @@ describe("native editor compose orchestration", () => {
   // does not hold what the editor shows: on a real Mac the saved message kept
   // the attachments and lost the pasted prose and the quoted original, while
   // the tool reported success. Attachments therefore go through the editor.
-  it("attaches through the editor after the prose, never through Mail scripting", () => {
+  it("attaches through the editor before the prose, never through Mail scripting", () => {
     const order: string[] = [];
     h.insert.mockImplementation(() => (order.push("insert"), { success: true }));
     h.attach.mockImplementation(() => (order.push("attach"), { success: true }));
     expect(draftWithNote().success).toBe(true);
-    expect(order).toEqual(["insert", "attach"]);
+    expect(order).toEqual(["attach", "insert"]);
+    // The prose ends with an empty line, so the files do not join its last line.
+    expect(h.insert.mock.calls[0][0].body).toMatch(/[^\n]\n$/);
     expect(h.attach).toHaveBeenCalledOnce();
     const request = h.attach.mock.calls[0][0];
     expect(request).toMatchObject({ messageId: 81, expectedSender: h.sender });
@@ -359,16 +361,22 @@ describe("native editor compose orchestration", () => {
     expect(h.attach).not.toHaveBeenCalled();
   });
 
-  it("stops before finalization when the attachments cannot be verified", () => {
+  it("stops before the prose and finalization when the attachments cannot be verified", () => {
     h.attach.mockReturnValue({ success: false, error: "attachments not verified" });
     const result = draftWithNote();
     expect(result).toMatchObject({ success: false, error: "attachments not verified" });
+    expect(h.insert).not.toHaveBeenCalled();
     expect(h.calls.some((c) => c.script.includes('return "native-finalized"'))).toBe(false);
   });
 
-  it("does not attach when the prose could not be inserted", () => {
+  it("stops before finalization when the prose could not be inserted", () => {
     h.insert.mockReturnValue({ success: false, error: "prose not verified" });
-    expect(draftWithNote().success).toBe(false);
-    expect(h.attach).not.toHaveBeenCalled();
+    expect(draftWithNote()).toMatchObject({ success: false, error: "prose not verified" });
+    expect(h.calls.some((c) => c.script.includes('return "native-finalized"'))).toBe(false);
+  });
+
+  it("leaves the prose as written for a message without attachments", () => {
+    expect(send(manager).success).toBe(true);
+    expect(h.insert.mock.calls[0][0].body).not.toMatch(/\n$/);
   });
 });

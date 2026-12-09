@@ -77,12 +77,15 @@ time limit of one composition is 15 seconds plus 200 ms per authored line, up
 to 60 seconds. Each insertion writes one line to the server's stderr with the
 stage names and their millisecond offsets, and nothing else.
 
-Attachments are pasted too. After the prose is verified, a second run of the
-bridge puts the files on the clipboard as file URLs, with the same ownership
-token and transient markers, moves to the end of the body with Cmd+Down and
-pastes once. It then looks for one new element per file, described by the file
-name, after everything that was in the editor before, and fails without saving
-or sending when a file is missing or the editor lost content. Mail's scripting
+Attachments are pasted too, in a run of the bridge of their own, before the
+prose. That run puts the files on the clipboard as file URLs, with the same
+ownership token and transient markers, moves to the start of the body with
+Cmd+Up and pastes once. It then looks for one new element per file, described
+by the file name, beside everything that was in the editor before, and fails
+without saving or sending when a file is missing or the editor lost content.
+The prose is pasted above the files afterwards, followed by an empty line, so
+the saved message reads: authored text, files, then a quoted original or a
+signature. Mail's scripting
 `make new attachment` is not used on this path: it rebuilds the message body
 from a scripting model that does not hold what the editor shows, so the saved
 message kept the attachments and lost the pasted prose and the quoted original.

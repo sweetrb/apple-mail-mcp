@@ -238,20 +238,30 @@ function baseName(path) {
   var parts = String(path).split('/');
   return parts[parts.length - 1].normalize('NFC');
 }
-// Files pasted at the end of the body become its last elements in document
-// order: a button, or an image, described by the file name ("name, size" for a
-// button). Every file must be matched by an element of its own among the new
-// ones, and nothing that was in the editor before may have gone. Mail's
+// Files are pasted at the top of the body, before the prose goes in above
+// them, so they end up between the authored text and a quoted original. Each
+// becomes a button, or an image, described by the file name ("name, size" for
+// a button). Every file must be matched by a description of its own that was
+// not in the editor before, and nothing that was there may have gone. Mail's
 // scripting interface cannot be used instead: adding an attachment through it
 // rebuilds the body from the scripting model, which does not hold what the
 // editor shows, and so discards the pasted prose and the quoted original.
-function attachmentsLanded(elements, beforeCount, paths) {
-  var added = elements.length - beforeCount;
-  if (added < paths.length || added > 8 * paths.length + 16) return false;
+function describedElements(elements) {
   var described = [];
-  for (var i = beforeCount; i < elements.length; i++) {
+  for (var i = 0; i < elements.length; i++) {
     var text = attr(elements[i], 'AXDescription');
     if (typeof text === 'string' && text.length) described.push(text.normalize('NFC'));
+  }
+  return described;
+}
+function attachmentsLanded(before, beforeCount, elements, paths) {
+  var added = elements.length - beforeCount;
+  if (added < paths.length || added > 8 * paths.length + 16) return false;
+  var described = describedElements(elements);
+  for (var i = 0; i < before.length; i++) {
+    var kept = described.indexOf(before[i]);
+    if (kept < 0) return false;
+    described.splice(kept, 1);
   }
   return paths.every(function (path) {
     var name = baseName(path);
@@ -410,7 +420,8 @@ function main(input) {
   // Declared after the prose path; a function declaration is hoisted.
   function attachFiles() {
     stage('attachment-snapshot');
-    var existing = body.entireContents().length;
+    var present = body.entireContents();
+    var existing = present.length, known = describedElements(present);
     var pasteboard = $.NSPasteboard.generalPasteboard;
     var saved = snapshotClipboard(pasteboard, input.recoveryToken);
     emit(saved);
@@ -432,9 +443,9 @@ function main(input) {
     held = Number(pasteboard.changeCount);
     emit({kind: 'clipboard-owned', count: held});
     if (!written || Number(pasteboard.pasteboardItems.count) !== input.paths.length + 1) fail('clipboard');
-    stage('attachment-cmd-down');
+    stage('attachment-cmd-up');
     checkFocus();
-    events.keyCode(125, {using: ['command down']});
+    events.keyCode(126, {using: ['command down']});
     checkFocus();
     if (Number(pasteboard.changeCount) !== held) fail('clipboard');
     stage('attachment-paste');
@@ -444,7 +455,7 @@ function main(input) {
     var landed = false;
     for (var wait = 0; wait < 20 && !landed; wait++) {
       delay(0.25);
-      landed = attachmentsLanded(body.entireContents(), existing, input.paths);
+      landed = attachmentsLanded(known, existing, body.entireContents(), input.paths);
     }
     checkFocus();
     if (Number(pasteboard.changeCount) !== held) fail('clipboard');
@@ -506,7 +517,7 @@ const NATIVE_STAGES = [
   "clipboard-restore",
   "attachment-snapshot",
   "attachment-write",
-  "attachment-cmd-down",
+  "attachment-cmd-up",
   "attachment-paste",
   "attachment-readback",
 ];
@@ -643,9 +654,9 @@ export function insertNativeAuthoredBody(input: NativeAuthoredBody): NativeEdito
 }
 
 /**
- * Attach files by pasting them at the end of the verified editor. This runs
- * after the prose is in place and replaces the scripting `make new attachment`,
- * which discards what the editor holds.
+ * Attach files by pasting them at the top of the verified editor. This runs
+ * before the prose goes in above them and replaces the scripting
+ * `make new attachment`, which discards what the editor holds.
  */
 export function attachNativeFiles(input: NativeAttachments): NativeEditorResult {
   if (

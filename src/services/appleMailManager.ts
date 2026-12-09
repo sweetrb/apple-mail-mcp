@@ -4976,13 +4976,9 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
           error: "Native compose returned an invalid identity; compose retained for inspection.",
         };
       }
-      const inserted = insertNativeAuthoredBody({
-        messageId,
-        markerSubject: marker,
-        body,
-        expectedSender,
-      });
-      if (!inserted.success) return inserted;
+      // Files first, at the top of the editor; the prose then goes in above
+      // them, which leaves the files under the authored text and above a
+      // quoted original or a signature.
       if (attachmentPaths.length) {
         const attached = attachNativeFiles({
           messageId,
@@ -4992,6 +4988,15 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
         });
         if (!attached.success) return attached;
       }
+      // Mail joins the last pasted line with what follows it, so an empty
+      // line is added to keep the files off the closing line of the prose.
+      const inserted = insertNativeAuthoredBody({
+        messageId,
+        markerSubject: marker,
+        body: attachmentPaths.length && body.trim() ? `${body.replace(/\s+$/, "")}\n` : body,
+        expectedSender,
+      });
+      if (!inserted.success) return inserted;
 
       const guard = `set _nativeMatches to (every outgoing message whose id is ${messageId})
         if (count of _nativeMatches) is not 1 then error "Native compose identity changed; nothing finalized."

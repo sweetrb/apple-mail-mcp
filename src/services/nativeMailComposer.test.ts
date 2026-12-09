@@ -1033,13 +1033,15 @@ describe("native editor attachments are pasted into the editor and verified ther
     nativeEditorPreflight();
     return h.run.mock.calls[0][1][3] as string;
   };
-  const landed = (elements: { AXDescription?: unknown }[], before: number, paths: string[]) => {
+  type Element = { AXDescription?: unknown };
+  const landed = (elements: Element[], before: Element[], paths: string[]) => {
     const source = script();
     const logic = source.slice(
       source.indexOf("function baseName"),
       source.indexOf("function address")
     );
-    return runInNewContext(`${logic};attachmentsLanded(elements, before, paths)`, {
+    const call = "attachmentsLanded(describedElements(before), before.length, elements, paths)";
+    return runInNewContext(`${logic};${call}`, {
       attr: (element: Record<string, unknown>, name: string) => element[name] ?? null,
       elements,
       before,
@@ -1099,62 +1101,72 @@ describe("native editor attachments are pasted into the editor and verified ther
     expect(branch).toContain("snapshotClipboard(pasteboard, input.recoveryToken)");
     expect(branch).toContain("org.apple-mail-mcp.native-composition");
     expect(branch).toContain("org.nspasteboard.TransientType");
-    // Cmd+Down, then exactly one Cmd+V, each behind a focus check.
-    expect(branch.match(/events\.keyCode\(125, /g)).toHaveLength(1);
+    // Cmd+Up, then exactly one Cmd+V, each behind a focus check.
+    expect(branch.match(/events\.keyCode\(126, /g)).toHaveLength(1);
     expect(branch.match(/events\.keyCode\(9, /g)).toHaveLength(1);
-    expect(branch.indexOf("checkFocus();")).toBeLessThan(branch.indexOf("events.keyCode(125"));
+    expect(branch.indexOf("checkFocus();")).toBeLessThan(branch.indexOf("events.keyCode(126"));
     expect(branch.indexOf("events.keyCode(9, ")).toBeLessThan(branch.indexOf("fail('attachment')"));
-    expect(branch).not.toMatch(/input\.body|input\.html|keyCode\(126/);
+    expect(branch).not.toMatch(/input\.body|input\.html|keyCode\(125/);
     expect(source).not.toMatch(/make new attachment|mailAttachments|\.send\(/);
   });
 
-  it("accepts files that arrived as buttons or images after the existing elements", () => {
+  it("accepts files that arrived as buttons or images, wherever they sit", () => {
     const paths = request.paths;
-    expect(landed([...old, button("report.pdf"), button("chart.png")], 5, paths)).toBe(true);
+    // Pasted at the top, the files come before what the editor already held.
+    expect(landed([button("report.pdf"), button("chart.png"), ...old], old, paths)).toBe(true);
     // An image is described by its bare name and brings a control of its own.
     expect(
-      landed([...old, { AXDescription: "chart.png" }, {}, button("report.pdf")], 5, paths)
+      landed([{ AXDescription: "chart.png" }, {}, button("report.pdf"), ...old], old, paths)
     ).toBe(true);
     // Order does not matter, and Unicode names compare in NFC.
     expect(
-      landed([...old, button("re\u0301sume\u0301.pdf")], 5, ["/tmp/r\u00e9sum\u00e9.pdf"])
+      landed([...old, button("re\u0301sume\u0301.pdf")], old, ["/tmp/r\u00e9sum\u00e9.pdf"])
     ).toBe(true);
   });
 
   it.each([
     ["nothing was added", [...old]],
-    ["only one of two files arrived", [...old, button("report.pdf")]],
+    ["only one of two files arrived", [button("report.pdf"), ...old]],
     [
       "the editor lost content while the files arrived",
-      [{}, button("report.pdf"), button("chart.png")],
+      [button("report.pdf"), button("chart.png"), {}],
     ],
-    ["another file arrived instead", [...old, button("report.pdf"), button("other.png")]],
+    ["another file arrived instead", [button("report.pdf"), button("other.png"), ...old]],
     [
       "a longer name merely starts with the wanted one",
-      [...old, button("report.pdf"), button("chart.png.exe")],
+      [button("report.pdf"), button("chart.png.exe"), ...old],
     ],
-    ["one element is offered for two files", [...old, button("report.pdf"), {}]],
+    ["one element is offered for two files", [button("report.pdf"), {}, ...old]],
     [
       "far more elements appeared than attachments can explain",
       [
-        ...old,
-        ...Array.from({ length: 40 }, () => ({})),
         button("report.pdf"),
         button("chart.png"),
+        ...Array.from({ length: 40 }, () => ({})),
+        ...old,
       ],
     ],
   ])("rejects the result when %s", (_label, elements) => {
-    expect(landed(elements, 5, request.paths)).toBe(false);
+    expect(landed(elements, old, request.paths)).toBe(false);
   });
 
   it("matches two files of the same name only with two elements", () => {
     const twice = ["/a/note.txt", "/b/note.txt"];
-    expect(landed([...old, button("note.txt")], 5, twice)).toBe(false);
-    expect(landed([...old, button("note.txt"), button("note.txt")], 5, twice)).toBe(true);
+    expect(landed([button("note.txt"), ...old], old, twice)).toBe(false);
+    expect(landed([button("note.txt"), button("note.txt"), ...old], old, twice)).toBe(true);
   });
 
   it("does not count an attachment that was already in the editor", () => {
-    expect(landed([...old, button("report.pdf")], 6, ["/x/report.pdf"])).toBe(false);
+    const held = [...old, button("report.pdf")];
+    expect(landed([{}, ...held], held, ["/x/report.pdf"])).toBe(false);
+    expect(landed([button("report.pdf"), ...held], held, ["/x/report.pdf"])).toBe(true);
+  });
+
+  it("rejects the result when a described element that was there has gone", () => {
+    const held = [...old, { AXDescription: "logo.png" }];
+    expect(
+      landed([button("report.pdf"), button("chart.png"), ...old, {}], held, request.paths)
+    ).toBe(false);
   });
 
   it("reports an unverified attachment with its stage and logs the timeline", () => {
