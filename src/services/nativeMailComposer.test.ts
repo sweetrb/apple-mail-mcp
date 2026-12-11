@@ -643,6 +643,21 @@ JSON.stringify({count: Number(items.count), types: ObjC.deepUnwrap(item.types).s
     expect(h.run).toHaveBeenCalledTimes(1);
   });
 
+  it("carries no paste-unavailable code: nothing raises it and Mail never disables Paste", () => {
+    // Mail reports its Paste menu item as enabled in every state the bridge can
+    // reach, so no check could raise this code. A paste that does nothing is
+    // caught by the readback (prose) or the element count (attachments).
+    h.run.mockReturnValue({
+      status: 0,
+      stdout: JSON.stringify({ success: false, code: "paste-unavailable" }),
+    });
+    const result = insertNativeAuthoredBody(input);
+    expect(h.run.mock.calls[0][1][3]).not.toContain("paste-unavailable");
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Native Mail composition failed; nothing was sent.");
+    expect(result.error).not.toContain("Paste command");
+  });
+
   it.each([
     { status: null, error: new Error("private body"), stdout: "" },
     { status: 1, stdout: "", stderr: "private body" },
