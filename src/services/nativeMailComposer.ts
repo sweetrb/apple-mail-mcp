@@ -470,7 +470,7 @@ try {
   main(JSON.parse(text));
   JSON.stringify({success: true});
 } catch (error) {
-  var allowed = ['accessibility', 'automation', 'automation-unavailable', 'identity', 'target', 'focus', 'clipboard', 'restore', 'readback', 'paste-unavailable', 'attachment'];
+  var allowed = ['accessibility', 'automation', 'automation-unavailable', 'identity', 'target', 'focus', 'clipboard', 'restore', 'readback', 'attachment'];
   JSON.stringify({success: false, code: allowed.indexOf(error.message) >= 0 ? error.message : 'bridge',
     stage: currentStage, focus: focusFailure || undefined, target: targetFailure || undefined,
     runtime: typeof error.errorNumber === 'number' ? error.errorNumber : undefined});
@@ -491,8 +491,6 @@ const ERRORS: Record<string, string> = {
   clipboard:
     "Native Mail composition stopped because the clipboard could not be preserved or changed unexpectedly.",
   restore: "Native Mail composition could not restore the previous clipboard; nothing was sent.",
-  "paste-unavailable":
-    "Mail's Paste command is unavailable for the verified editor; nothing was sent.",
   readback: "Native Mail composition could not verify the inserted prose; nothing was sent.",
   attachment:
     "Native Mail composition could not verify the attachments in the editor; nothing was sent. Inspect the marked draft before retrying.",

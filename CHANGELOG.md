@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [2.20.77] - 2026-12-11
+
+### Removed
+
+- **The unused `paste-unavailable` error of `composition: "native-editor"`.** The code has been in the native bridge's list of reportable errors, with a message of its own, since #337, but nothing ever raised it: there is no check of Mail's Paste command on the prose path or on the attachment path added in 2.20.76. A check would have nothing to read. Mail's Paste menu item (found by its key equivalent, `V` with no extra modifiers) reported `AXEnabled` as true in every state the bridge can reach on macOS 27.2.1 with Mail 16.0: the editor focused with a string, an empty clipboard or a file URL on the clipboard, no focused element at all, and the Edit menu open. Both paths already confirm, directly before Cmd+V, that the focused element is the `message body` web area of the marked window, and a paste that does nothing is still caught afterwards as `readback` (prose) or `attachment` (files). No behavior changes: the code could not be returned. A test in `src/services/nativeMailComposer.test.ts` asserts that the bridge script no longer names it.
+
+### Documentation
+
+- **Known Limitations: replying can replace an earlier reply draft.** Mail keeps one reply draft per original message. On macOS 27.2.1 with Mail 16.0, a second `reply-to-message` with `send: false` to the same original left only the second draft (Gmail, on the default and the `native-editor` composition), and a saved reply draft was gone after a reply to that original was sent (Exchange). The server deletes no draft on these paths.
+
 ## [2.20.76] - 2026-12-10
 
 ### Fixed
