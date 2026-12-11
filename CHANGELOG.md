@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.76] - 2026-12-10
+
+### Fixed
+
+- **`composition: "native-editor"` with `attachments` saved or sent a message with an empty body, and reported success.** The native path pasted the prose into Mail's editor and then added the files with AppleScript's `make new attachment`. Mail rebuilds the body from its scripting model when an attachment is added that way, and that model does not hold what the editor shows: for a reply opened with `reply ... with opening window` the scripting `content` is empty while the editor shows the quoted original. The body was therefore replaced by the attachments alone. On the reporting Mac (macOS 27.2.1, Mail 16.0, Exchange) a reply editor of 82 accessibility elements dropped to 3 for every placement tried (`after the last paragraph`, `after the last character`, inside `content`, no location), and the saved drafts of a reply and of a new message both held the attachments and a 2-character body. The tool answered `Reply saved as draft with 2 attachment(s)`. Attachments are now pasted into the verified editor instead: a run of the native bridge of its own puts the authorized files on the clipboard as file URLs with the same ownership token and transient markers as the prose, moves to the start of the body with Cmd+Up, pastes once, and waits up to five seconds for one new element per file, described by its name, beside everything that was already in the editor. The prose is then pasted above the files, followed by an empty line, so the message reads: authored text, files, quoted original or signature. A missing file, or an editor that lost content, fails with a new `attachment` error before anything is saved or sent. The same reply with two PDFs is now saved with its prose, its quoted original and both files, and a new message with a PDF, an image and an inline text file keeps its prose and all three. Regression coverage in `src/services/nativeMailComposer.test.ts` and `src/services/appleMailManager.nativeComposer.test.ts`, which also asserts that no script on the native path contains `make new attachment`. Fixes #408.
+
 ## [2.20.75] - 2026-12-09
 ### Changed
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
@@ -37,7 +43,9 @@
 Carried forward from #382 (@JaumeAP) as a continuation: the recovery commit that PR also carried stays in #381.
 
 ## [2.20.69] - 2026-12-02
+
 ### Changed
+
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
 
 ## [2.20.68] - 2026-12-01
@@ -59,7 +67,9 @@ Carried forward from #382 (@JaumeAP) as a continuation: the recovery commit that
 - **`list-messages` could hold every later tool call hostage when the IMAP server stalled.** Its IMAP path ran with no stop signal, and for both `list-messages` and `search-messages` the stages before the per-mailbox loop — the connect, the liveness NOOP on a kept-alive connection, and the mailbox LIST — were not bounded by one either. When Gmail stopped answering mid-handshake or mid-command, the call kept running after the MCP client had timed out, holding the serial gate. Every retry queued behind it and timed out in turn: a scheduled triage run on 2026-11-30 aborted after four consecutive 10s timeouts on one INBOX, even though the same mailbox answered a direct IMAP session in under a second. `list-messages` now uses the same cancel-or-deadline stop as `search-messages` (`APPLE_MAIL_MCP_SEARCH_DEADLINE_MS`, default 45s, measured from arrival). A stalled connect has its socket closed, and a stalled NOOP or LIST abandons the connection without a logout that would queue behind it. The call then returns at once with `partial: true` and `timedOutMailboxes` naming the mailbox it never reached. A stopped connect is also dropped from the single-flight map, so the next call reconnects instead of joining the dead handshake, and a late completion is closed rather than pooled over the new connection. Regression coverage is in `src/services/imapClient.listStall.test.ts`. One existing expectation changed: a search cancelled before it starts now reports `timedOutMailboxes: ["*"]`, because the mailbox LIST is no longer awaited once the call has stopped.
 
 ## [2.20.65] - 2026-11-25
+
 ### Changed
+
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
 
 ## [2.20.64] - 2026-11-24
@@ -75,7 +85,9 @@ Carried forward from #382 (@JaumeAP) as a continuation: the recovery commit that
 - `send-saved-draft`: preview a stored IMAP draft and submit only its approved UIDVALIDITY/UID/MIME SHA-256 revision through the matching SMTP identity. Continues @maxschuetz06's stored-MIME design in #241, with the approach agreed in #372. Preserves bodies, attachments and threading; strips Bcc only from the wire copy. Partial/unknown acceptance preserves the draft and reports accepted/rejected recipients without retries or transport fallback. Sent-copy filing/deduplication and revision-checked MOVE-to-Trash cleanup have separate outcomes; unverified removal is never reported as confirmed. Repeated attempted revisions are guarded within the server process; after restart an uncertain submission needs provider reconciliation. The tool is unavailable in no_send/read_only modes. Existing create-draft/native-editor behavior remains unchanged.
 
 ## [2.20.62] - 2026-11-18
+
 ### Changed
+
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
 
 ## [2.20.61] - 2026-11-17

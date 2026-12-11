@@ -4,6 +4,7 @@ const h = vi.hoisted(() => ({
   calls: [] as { script: string; options: unknown }[],
   preflight: vi.fn(),
   insert: vi.fn(),
+  attach: vi.fn(),
   subject: "Re: Original — ç  ",
   creationFailure: false,
   finalFailure: false,
@@ -16,6 +17,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@/services/nativeMailComposer.js", () => ({
   nativeEditorPreflight: h.preflight,
   insertNativeAuthoredBody: h.insert,
+  attachNativeFiles: h.attach,
 }));
 vi.mock("@/utils/applescript.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/utils/applescript.js")>();
@@ -63,6 +65,7 @@ describe("native editor compose orchestration", () => {
     h.calls.length = 0;
     h.preflight.mockReset().mockReturnValue({ success: true });
     h.insert.mockReset().mockReturnValue({ success: true });
+    h.attach.mockReset().mockReturnValue({ success: true });
     h.creationFailure = false;
     h.finalFailure = false;
     h.sendRejected = false;
@@ -313,26 +316,67 @@ describe("native editor compose orchestration", () => {
     expect(h.calls.some((c) => c.script.includes("make new outgoing message"))).toBe(false);
   });
 
-  it("appends attachments only after paste and checks the original-plus-added count", () => {
-    expect(
-      manager.createDraft(
-        [],
-        "s",
-        "b",
-        undefined,
-        undefined,
-        "Work",
-        [{ filename: "note.txt", contentBase64: "aGVsbG8=" }],
-        true
-      ).success
-    ).toBe(true);
-    expect(creation()).not.toContain("make new attachment");
+  const draftWithNote = () =>
+    manager.createDraft(
+      [],
+      "s",
+      "b",
+      undefined,
+      undefined,
+      "Work",
+      [{ filename: "note.txt", contentBase64: "aGVsbG8=" }],
+      true
+    );
+
+  // Mail's scripting `make new attachment` rebuilds the body from a model that
+  // does not hold what the editor shows: on a real Mac the saved message kept
+  // the attachments and lost the pasted prose and the quoted original, while
+  // the tool reported success. Attachments therefore go through the editor.
+  it("attaches through the editor before the prose, never through Mail scripting", () => {
+    const order: string[] = [];
+    h.insert.mockImplementation(() => (order.push("insert"), { success: true }));
+    h.attach.mockImplementation(() => (order.push("attach"), { success: true }));
+    expect(draftWithNote().success).toBe(true);
+    expect(order).toEqual(["attach", "insert"]);
+    // The prose ends with an empty line, so the files do not join its last line.
+    expect(h.insert.mock.calls[0][0].body).toMatch(/[^\n]\n$/);
+    expect(h.attach).toHaveBeenCalledOnce();
+    const request = h.attach.mock.calls[0][0];
+    expect(request).toMatchObject({ messageId: 81, expectedSender: h.sender });
+    expect(request.markerSubject).toBe(h.insert.mock.calls[0][0].markerSubject);
+    expect(request.paths).toHaveLength(1);
+    expect(request.paths[0]).toMatch(/^\/.*\/note\.txt$/);
+    for (const call of h.calls) {
+      expect(call.script).not.toContain("make new attachment");
+      expect(call.script).not.toContain("attachments of content");
+    }
     const script = finalization();
-    expect(script).toContain("make new attachment");
-    expect(script).toContain("(count of attachments of content of _nativeMessage) + 1");
-    expect(script).toContain("attachCount >= _nativeExpectedAttachments");
-    expect(script).toContain("if attachCount < _nativeExpectedAttachments then error");
     expect(script).not.toMatch(/content:|set content/);
-    expect(script.match(/Native compose recipients changed/g)).toHaveLength(2);
+    // Identity is still re-checked right before the subject is restored.
+    expect(script.match(/Native compose recipients changed/g)).toHaveLength(1);
+  });
+
+  it("does not open the attach step for a message without attachments", () => {
+    expect(send(manager).success).toBe(true);
+    expect(h.attach).not.toHaveBeenCalled();
+  });
+
+  it("stops before the prose and finalization when the attachments cannot be verified", () => {
+    h.attach.mockReturnValue({ success: false, error: "attachments not verified" });
+    const result = draftWithNote();
+    expect(result).toMatchObject({ success: false, error: "attachments not verified" });
+    expect(h.insert).not.toHaveBeenCalled();
+    expect(h.calls.some((c) => c.script.includes('return "native-finalized"'))).toBe(false);
+  });
+
+  it("stops before finalization when the prose could not be inserted", () => {
+    h.insert.mockReturnValue({ success: false, error: "prose not verified" });
+    expect(draftWithNote()).toMatchObject({ success: false, error: "prose not verified" });
+    expect(h.calls.some((c) => c.script.includes('return "native-finalized"'))).toBe(false);
+  });
+
+  it("leaves the prose as written for a message without attachments", () => {
+    expect(send(manager).success).toBe(true);
+    expect(h.insert.mock.calls[0][0].body).not.toMatch(/\n$/);
   });
 });
