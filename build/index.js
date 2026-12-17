@@ -69418,7 +69418,7 @@ async function imapAppendSentCopy(smtpUser, raw, deps = {}, opts = {}) {
       const listed = await client.list().catch(() => void 0);
       const boxes = listed ?? [];
       const flagged = boxes.filter((b) => b.specialUse?.toLowerCase() === "\\sent");
-      const advertised = flagged.filter((b) => b.specialUseSource !== "name");
+      const advertised = boxes.filter((b) => b.flags?.has("\\Sent"));
       const path3 = (advertised.length === 1 ? advertised[0].path : listed && configuredSentPath(boxes, await accountSentMailbox(smtpUser, cfg.host))) || await resolveMailboxPath(client, "sent", "list", listed);
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
@@ -69451,11 +69451,15 @@ ${host}`;
       () => void 0
     );
     sentLookups.set(key, answer);
+    void answer.then((path3) => {
+      if (!path3) setTimeout(() => sentLookups.delete(key), SENT_LOOKUP_MISS_MS).unref();
+    });
   }
   return answer;
 }
 function sentLookupScript(address, host) {
   return `if application "Mail" is running then
+  with timeout of 2 seconds
   tell application "Mail"
     repeat with _pass from 1 to 3
       repeat with _mb in mailboxes of sent mailbox
@@ -69492,6 +69496,7 @@ function sentLookupScript(address, host) {
       end repeat
     end repeat
   end tell
+  end timeout
 end if
 return ""`;
 }
@@ -70669,7 +70674,7 @@ async function imapThread(id, deps = {}, limit = 50) {
     true
   );
 }
-var import_imapflow, IMAP_ENV, ImapCallStopped, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, sentLookups, runSentLookup, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
+var import_imapflow, IMAP_ENV, ImapCallStopped, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, sentLookups, SENT_LOOKUP_MISS_MS, runSentLookup, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
 var init_imapClient = __esm({
   "src/services/imapClient.ts"() {
     "use strict";
@@ -70789,6 +70794,7 @@ var init_imapClient = __esm({
     SENT_COPY_GMAIL_POLL_INTERVAL_MS = 500;
     GMAIL_HOST = /(^|\.)(gmail|googlemail)\.com$/i;
     sentLookups = /* @__PURE__ */ new Map();
+    SENT_LOOKUP_MISS_MS = 6e4;
     runSentLookup = (script) => new Promise((resolve5, reject) => {
       execFile(
         "osascript",

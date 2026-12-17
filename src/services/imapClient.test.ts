@@ -1102,7 +1102,7 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
       list: async () => [
-        { path: "Sent", name: "Sent", specialUse: "\\Sent", specialUseSource: "name" },
+        { path: "Sent", name: "Sent", specialUse: "\\Sent" },
         { path: "Sent Messages", name: "Sent Messages" },
         { path: "INBOX/Elements enviats", name: "Elements enviats" },
       ],
@@ -1120,7 +1120,12 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
   it("uses the only mailbox the server flags \\Sent, on one LIST, without asking Mail", async () => {
     const list = vi.fn(async () => [
       { path: "Sent", name: "Sent" },
-      { path: "Sent Messages", name: "Sent Messages", specialUse: "\\Sent" },
+      {
+        path: "Sent Messages",
+        name: "Sent Messages",
+        specialUse: "\\Sent",
+        flags: new Set(["\\Sent"]),
+      },
     ]);
     const accountSentMailbox = vi.fn(() => "Sent");
     const client: ImapClientLike = {
@@ -1140,7 +1145,28 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     expect(list).toHaveBeenCalledTimes(1);
   });
 
-  it("asks Mail for the Sent mailbox once per address and host, also after a failure", async () => {
+  it("asks Mail when the server flags several mailboxes \\Sent", async () => {
+    const flags = new Set(["\\Sent"]);
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      // imapflow gives `specialUse` to one of them only.
+      list: async () => [
+        { path: "Sent", name: "Sent", specialUse: "\\Sent", flags },
+        { path: "Sent Messages", name: "Sent Messages", flags },
+      ],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "raw",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages" }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent Messages" });
+  });
+
+  it("asks Mail for the Sent mailbox once per address and host, and after a failure only a minute later", async () => {
+    vi.useFakeTimers();
     const run = vi.fn(async () => "Sent Messages\n");
     expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
     expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
@@ -1149,6 +1175,10 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
     expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
     expect(failing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await mailAccountSentMailbox("slow@example.com", "h", failing);
+    expect(failing).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
   });
 
   it("does not append when the server filed its copy in \\Sent and Mail names another mailbox", async () => {
@@ -1156,12 +1186,7 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
       list: async () => [
-        {
-          path: "[Gmail]/Sent Mail",
-          name: "Sent Mail",
-          specialUse: "\\Sent",
-          specialUseSource: "name",
-        },
+        { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent" },
         { path: "Sent Messages", name: "Sent Messages" },
       ],
       getMailboxLock: async (path: string) => {

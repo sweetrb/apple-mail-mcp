@@ -178,8 +178,6 @@ interface ImapMailboxListing {
   name: string;
   /** RFC 6154 special-use flag ("\\Trash", "\\Sent", …) when the server advertises it. */
   specialUse?: string;
-  /** imapflow's origin of `specialUse`; "name" means it was guessed from the mailbox name. */
-  specialUseSource?: string;
   /** Includes "\\Noselect" for hierarchy containers that cannot be opened. */
   flags?: Set<string>;
 }
@@ -2773,12 +2771,13 @@ export async function imapAppendSentCopy(
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
       // One mailbox the server itself flags \Sent decides. Otherwise (a server
       // may hold both "Sent" and "Sent Messages") the account's own setting in
-      // Mail breaks the tie, and without an answer the name resolves. A flag
-      // imapflow guessed from the name is not the server's.
+      // Mail breaks the tie, and without an answer the name resolves. Counted
+      // on the raw LIST flags: imapflow gives `specialUse` to one mailbox only,
+      // and guesses it from the name when no mailbox is flagged.
       const listed = await client.list().catch(() => undefined);
       const boxes = listed ?? [];
       const flagged = boxes.filter((b) => b.specialUse?.toLowerCase() === "\\sent");
-      const advertised = flagged.filter((b) => b.specialUseSource !== "name");
+      const advertised = boxes.filter((b) => b.flags?.has("\\Sent"));
       const path =
         (advertised.length === 1
           ? advertised[0].path
@@ -2812,8 +2811,9 @@ export async function imapAppendSentCopy(
  * that owns `address`, preferring the account logged in as it on `host` (an
  * Apple ID account can share the login), then any login, then an alias.
  * Undefined when Mail is not running, has no such account or cannot be asked.
- * Asked once per address and host for the life of the process, without blocking
- * the event loop and without a retry: a slow Mail must not hold up the server.
+ * Asked without blocking the event loop and without a retry: a slow Mail must
+ * not hold up the server. An answer is kept for the life of the process, no
+ * answer for a minute, so a Mail that was closed or slow is asked again.
  */
 export function mailAccountSentMailbox(
   address: string,
@@ -2829,11 +2829,15 @@ export function mailAccountSentMailbox(
       () => undefined
     );
     sentLookups.set(key, answer);
+    void answer.then((path) => {
+      if (!path) setTimeout(() => sentLookups.delete(key), SENT_LOOKUP_MISS_MS).unref();
+    });
   }
   return answer;
 }
 
 const sentLookups = new Map<string, Promise<string | undefined>>();
+const SENT_LOOKUP_MISS_MS = 60_000;
 
 const runSentLookup = (script: string): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -2846,7 +2850,9 @@ const runSentLookup = (script: string): Promise<string> =>
   });
 
 function sentLookupScript(address: string, host: string): string {
+  // `with timeout`: killing osascript alone leaves its events queued in Mail (#11).
   return `if application "Mail" is running then
+  with timeout of 2 seconds
   tell application "Mail"
     repeat with _pass from 1 to 3
       repeat with _mb in mailboxes of sent mailbox
@@ -2883,6 +2889,7 @@ function sentLookupScript(address: string, host: string): string {
       end repeat
     end repeat
   end tell
+  end timeout
 end if
 return ""`;
 }
