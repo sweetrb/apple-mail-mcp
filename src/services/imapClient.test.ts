@@ -11,6 +11,7 @@ import {
   imapDeleteMailbox,
   imapRenameMailbox,
   imapAppendSentCopy,
+  mailAccountSentMailbox,
   extractRawMessageId,
   isGmailHost,
   encodeImapId,
@@ -1101,7 +1102,7 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
       list: async () => [
-        { path: "Sent", name: "Sent", specialUse: "\\Sent" },
+        { path: "Sent", name: "Sent", specialUse: "\\Sent", specialUseSource: "name" },
         { path: "Sent Messages", name: "Sent Messages" },
         { path: "INBOX/Elements enviats", name: "Elements enviats" },
       ],
@@ -1116,12 +1117,51 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     expect(r).toEqual({ attempted: true, success: true, mailbox: expected });
   });
 
+  it("uses the only mailbox the server flags \\Sent, on one LIST, without asking Mail", async () => {
+    const list = vi.fn(async () => [
+      { path: "Sent", name: "Sent" },
+      { path: "Sent Messages", name: "Sent Messages", specialUse: "\\Sent" },
+    ]);
+    const accountSentMailbox = vi.fn(() => "Sent");
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list,
+      search: async () => [],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: { ...cfg, host: "imap.example.com" }, connect: async () => client },
+      { accountSentMailbox }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent Messages" });
+    expect(accountSentMailbox).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks Mail for the Sent mailbox once per address and host, also after a failure", async () => {
+    const run = vi.fn(async () => "Sent Messages\n");
+    expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
+    expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
+    expect(run).toHaveBeenCalledTimes(1);
+    const failing = vi.fn(async () => Promise.reject(new Error("timed out")));
+    expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
+    expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
+    expect(failing).toHaveBeenCalledTimes(1);
+  });
+
   it("does not append when the server filed its copy in \\Sent and Mail names another mailbox", async () => {
     let selected = "";
     const client: ImapClientLike = {
       ...makeClient([], {}),
       list: async () => [
-        { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent" },
+        {
+          path: "[Gmail]/Sent Mail",
+          name: "Sent Mail",
+          specialUse: "\\Sent",
+          specialUseSource: "name",
+        },
         { path: "Sent Messages", name: "Sent Messages" },
       ],
       getMailboxLock: async (path: string) => {

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **The Sent copy of an SMTP send is filed in the mailbox Mail.app uses as Sent for the account.** The copy was filed in the mailbox literally named `Sent` whenever one existed, so on an account that has both `Sent` and Apple Mail's `Sent Messages` it landed in a folder Mail does not show as Sent, while AppleScript sends went to `Sent Messages`. Mail is now asked for the account's configured Sent mailbox, matched on the server by full path. When Mail is not running or names no listed mailbox, the previous resolution applies. `build/` is regenerated.
+- **The Sent copy of an SMTP send is filed in the mailbox Mail.app uses as Sent for the account.** The copy was filed in the mailbox literally named `Sent` whenever one existed, so on an account that has both `Sent` and Apple Mail's `Sent Messages` it landed in a folder Mail does not show as Sent, while AppleScript sends went to `Sent Messages`. A mailbox the server alone flags `\Sent` is used as is. When the server flags none, or several, Mail is asked once per account (asynchronously, 2 s cap) for its configured Sent mailbox, matched on the server by full path. When Mail is not running or names no listed mailbox, the previous resolution applies. `build/` is regenerated.
 
 ## [2.20.80] - 2026-12-16
 
@@ -13,9 +13,7 @@
 - **Raised the `semver` override floor to `>=7.8.6 <8`** (GHSA-rfgr-cjwv-66j6, moderate: ReDoS in range parsing). Dev-only, reached via `@vitest/coverage-v8` -> `istanbul-lib-report` -> `make-dir`; not in the shipped bundle.
 
 ## [2.20.79] - 2026-12-16
-
 ### Changed
-
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
 
 ## [2.20.78] - 2026-12-12
@@ -41,9 +39,7 @@
 - **`composition: "native-editor"` with `attachments` saved or sent a message with an empty body, and reported success.** The native path pasted the prose into Mail's editor and then added the files with AppleScript's `make new attachment`. Mail rebuilds the body from its scripting model when an attachment is added that way, and that model does not hold what the editor shows: for a reply opened with `reply ... with opening window` the scripting `content` is empty while the editor shows the quoted original. The body was therefore replaced by the attachments alone. On the reporting Mac (macOS 27.2.1, Mail 16.0, Exchange) a reply editor of 82 accessibility elements dropped to 3 for every placement tried (`after the last paragraph`, `after the last character`, inside `content`, no location), and the saved drafts of a reply and of a new message both held the attachments and a 2-character body. The tool answered `Reply saved as draft with 2 attachment(s)`. Attachments are now pasted into the verified editor instead: a run of the native bridge of its own puts the authorized files on the clipboard as file URLs with the same ownership token and transient markers as the prose, moves to the start of the body with Cmd+Up, pastes once, and waits up to five seconds for one new element per file, described by its name, beside everything that was already in the editor. The prose is then pasted above the files, followed by an empty line, so the message reads: authored text, files, quoted original or signature. A missing file, or an editor that lost content, fails with a new `attachment` error before anything is saved or sent. The same reply with two PDFs is now saved with its prose, its quoted original and both files, and a new message with a PDF, an image and an inline text file keeps its prose and all three. Regression coverage in `src/services/nativeMailComposer.test.ts` and `src/services/appleMailManager.nativeComposer.test.ts`, which also asserts that no script on the native path contains `make new attachment`. Fixes #408.
 
 ## [2.20.75] - 2026-12-09
-
 ### Changed
-
 - Dependency bump via Dependabot; committed bundle rebuilt. (automated)
 
 ## [2.20.74] - 2026-12-08

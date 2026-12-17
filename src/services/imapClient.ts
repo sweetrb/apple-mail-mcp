@@ -40,7 +40,7 @@ import { ImapFlow } from "imapflow";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { readKeychainPassword } from "@/services/smtpMailer.js";
 import { SETUP_HINT } from "@/utils/docsUrls.js";
-import { executeAppleScript } from "@/utils/applescript.js";
+import { execFile } from "node:child_process";
 import { sameAttachmentName } from "@/utils/attachmentName.js";
 import { mailboxNameKey, nfc } from "@/utils/mailboxName.js";
 import { locationSuffix } from "@/utils/messageLocation.js";
@@ -178,6 +178,8 @@ interface ImapMailboxListing {
   name: string;
   /** RFC 6154 special-use flag ("\\Trash", "\\Sent", …) when the server advertises it. */
   specialUse?: string;
+  /** imapflow's origin of `specialUse`; "name" means it was guessed from the mailbox name. */
+  specialUseSource?: string;
   /** Includes "\\Noselect" for hierarchy containers that cannot be opened. */
   flags?: Set<string>;
 }
@@ -779,12 +781,14 @@ function staticMailboxAlias(mailbox: string): string {
 export async function resolveMailboxPath(
   client: ImapClientLike,
   mailbox: string | undefined,
-  _mode: "search" | "list"
+  _mode: "search" | "list",
+  /** A LIST result the caller already has; fetched when omitted. */
+  listing?: ImapMailboxListing[]
 ): Promise<string> {
   if (!mailbox) return "INBOX";
   let boxes: ImapMailboxListing[];
   try {
-    boxes = await client.list();
+    boxes = listing ?? (await client.list());
   } catch {
     // LIST failed — fall back to the static guess, same as resolveTrashPath's
     // own `!listed` fallback.
@@ -2712,7 +2716,10 @@ export interface SentCopyOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   /** Path of the Sent mailbox configured for an address; default asks Mail.app. */
-  accountSentMailbox?: (address: string, host: string) => string | undefined;
+  accountSentMailbox?: (
+    address: string,
+    host: string
+  ) => string | undefined | Promise<string | undefined>;
 }
 
 /** Gmail's SMTP auto-files every submitted message into [Gmail]/Sent Mail. */
@@ -2764,20 +2771,27 @@ export async function imapAppendSentCopy(
     opts.accountSentMailbox ?? (deps.connect ? () => undefined : mailAccountSentMailbox);
   try {
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
-      // The account's own setting in Mail decides: a server may hold both
-      // "Sent" and "Sent Messages". Without an answer, resolve by name.
-      const boxes = await client.list().catch(() => []);
+      // One mailbox the server itself flags \Sent decides. Otherwise (a server
+      // may hold both "Sent" and "Sent Messages") the account's own setting in
+      // Mail breaks the tie, and without an answer the name resolves. A flag
+      // imapflow guessed from the name is not the server's.
+      const listed = await client.list().catch(() => undefined);
+      const boxes = listed ?? [];
+      const flagged = boxes.filter((b) => b.specialUse?.toLowerCase() === "\\sent");
+      const advertised = flagged.filter((b) => b.specialUseSource !== "name");
       const path =
-        configuredSentPath(boxes, accountSentMailbox(smtpUser, cfg.host)) ??
-        (await resolveMailboxPath(client, "sent", "list"));
+        (advertised.length === 1
+          ? advertised[0].path
+          : listed && configuredSentPath(boxes, await accountSentMailbox(smtpUser, cfg.host))) ||
+        (await resolveMailboxPath(client, "sent", "list", listed));
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? (opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS) : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
         // A server that files its own copy does it in \Sent or in the mailbox
         // named Sent, and either may not be `path`. Only the first is polled.
-        const special = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent")?.path ?? path;
-        const named = await resolveMailboxPath(client, "sent", "list").catch(() => path);
+        const special = flagged[0]?.path ?? path;
+        const named = await resolveMailboxPath(client, "sent", "list", listed).catch(() => path);
         for (const [i, box] of [...new Set([special, path, named])].entries()) {
           if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep, now)) {
             return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
@@ -2798,11 +2812,41 @@ export async function imapAppendSentCopy(
  * that owns `address`, preferring the account logged in as it on `host` (an
  * Apple ID account can share the login), then any login, then an alias.
  * Undefined when Mail is not running, has no such account or cannot be asked.
+ * Asked once per address and host for the life of the process, without blocking
+ * the event loop and without a retry: a slow Mail must not hold up the server.
  */
-function mailAccountSentMailbox(address: string, host: string): string | undefined {
-  if (/["\\\r\n]/.test(address + host)) return undefined;
-  const res = executeAppleScript(
-    `if application "Mail" is running then
+export function mailAccountSentMailbox(
+  address: string,
+  host: string,
+  run: (script: string) => Promise<string> = runSentLookup
+): Promise<string | undefined> {
+  if (/["\\\r\n]/.test(address + host)) return Promise.resolve(undefined);
+  const key = `${address}\n${host}`;
+  let answer = sentLookups.get(key);
+  if (!answer) {
+    answer = run(sentLookupScript(address, host)).then(
+      (out) => out.trim() || undefined,
+      () => undefined
+    );
+    sentLookups.set(key, answer);
+  }
+  return answer;
+}
+
+const sentLookups = new Map<string, Promise<string | undefined>>();
+
+const runSentLookup = (script: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    execFile(
+      "osascript",
+      ["-e", script],
+      { timeout: 2000, killSignal: "SIGKILL", encoding: "utf8" },
+      (error, stdout) => (error ? reject(error) : resolve(stdout))
+    );
+  });
+
+function sentLookupScript(address: string, host: string): string {
+  return `if application "Mail" is running then
   tell application "Mail"
     repeat with _pass from 1 to 3
       repeat with _mb in mailboxes of sent mailbox
@@ -2840,10 +2884,7 @@ function mailAccountSentMailbox(address: string, host: string): string | undefin
     end repeat
   end tell
 end if
-return ""`,
-    { timeoutMs: 8000, maxRetries: 1 }
-  );
-  return (res.success && res.output.trim()) || undefined;
+return ""`;
 }
 
 /**
