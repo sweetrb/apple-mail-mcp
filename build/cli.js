@@ -61804,16 +61804,17 @@ async function imapAppendSentCopy(smtpUser, raw, deps = {}, opts = {}) {
   const accountSentMailbox = opts.accountSentMailbox ?? (deps.connect ? () => void 0 : mailAccountSentMailbox);
   try {
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
-      const path3 = configuredSentPath(
-        await client.list().catch(() => []),
-        accountSentMailbox(smtpUser, cfg.host)
-      ) ?? await resolveMailboxPath(client, "sent", "list");
+      const boxes = await client.list().catch(() => []);
+      const path3 = configuredSentPath(boxes, accountSentMailbox(smtpUser, cfg.host)) ?? await resolveMailboxPath(client, "sent", "list");
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
-        if (await sentCopyPresent(client, path3, messageId, budget, interval, sleep2, now)) {
-          return { attempted: true, success: true, mailbox: path3, alreadyFiled: true };
+        const special = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent")?.path ?? path3;
+        for (const [i, box] of [.../* @__PURE__ */ new Set([special, path3])].entries()) {
+          if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep2, now)) {
+            return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
+          }
         }
       }
       const res = await client.append(path3, raw, ["\\Seen"]);

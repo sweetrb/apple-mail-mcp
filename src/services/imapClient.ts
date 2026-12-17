@@ -2766,17 +2766,21 @@ export async function imapAppendSentCopy(
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
       // The account's own setting in Mail decides: a server may hold both
       // "Sent" and "Sent Messages". Without an answer, resolve by name.
+      const boxes = await client.list().catch(() => []);
       const path =
-        configuredSentPath(
-          await client.list().catch(() => []),
-          accountSentMailbox(smtpUser, cfg.host)
-        ) ?? (await resolveMailboxPath(client, "sent", "list"));
+        configuredSentPath(boxes, accountSentMailbox(smtpUser, cfg.host)) ??
+        (await resolveMailboxPath(client, "sent", "list"));
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? (opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS) : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
-        if (await sentCopyPresent(client, path, messageId, budget, interval, sleep, now)) {
-          return { attempted: true, success: true, mailbox: path, alreadyFiled: true };
+        // A server that files its own copy does it in \Sent, which may not be
+        // `path`. Only that first mailbox is polled.
+        const special = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent")?.path ?? path;
+        for (const [i, box] of [...new Set([special, path])].entries()) {
+          if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep, now)) {
+            return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
+          }
         }
       }
       const res = await client.append(path, raw, ["\\Seen"]);

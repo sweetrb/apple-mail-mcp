@@ -1116,6 +1116,34 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     expect(r).toEqual({ attempted: true, success: true, mailbox: expected });
   });
 
+  it("does not append when the server filed its copy in \\Sent and Mail names another mailbox", async () => {
+    let selected = "";
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent" },
+        { path: "Sent Messages", name: "Sent Messages" },
+      ],
+      getMailboxLock: async (path: string) => {
+        selected = path;
+        return { release: () => undefined };
+      },
+      search: async () => (selected === "[Gmail]/Sent Mail" ? [7] : []),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages", gmailPollMs: 0 }
+    );
+    expect(r).toEqual({
+      attempted: true,
+      success: true,
+      mailbox: "[Gmail]/Sent Mail",
+      alreadyFiled: true,
+    });
+  });
+
   it("reports a server-rejected APPEND as a failure, not a thrown error", async () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
