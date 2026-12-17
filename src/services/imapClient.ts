@@ -40,6 +40,7 @@ import { ImapFlow } from "imapflow";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { readKeychainPassword } from "@/services/smtpMailer.js";
 import { SETUP_HINT } from "@/utils/docsUrls.js";
+import { execFile } from "node:child_process";
 import { sameAttachmentName } from "@/utils/attachmentName.js";
 import { mailboxNameKey, nfc } from "@/utils/mailboxName.js";
 import { locationSuffix } from "@/utils/messageLocation.js";
@@ -778,12 +779,14 @@ function staticMailboxAlias(mailbox: string): string {
 export async function resolveMailboxPath(
   client: ImapClientLike,
   mailbox: string | undefined,
-  _mode: "search" | "list"
+  _mode: "search" | "list",
+  /** A LIST result the caller already has; fetched when omitted. */
+  listing?: ImapMailboxListing[]
 ): Promise<string> {
   if (!mailbox) return "INBOX";
   let boxes: ImapMailboxListing[];
   try {
-    boxes = await client.list();
+    boxes = listing ?? (await client.list());
   } catch {
     // LIST failed — fall back to the static guess, same as resolveTrashPath's
     // own `!listed` fallback.
@@ -2710,6 +2713,11 @@ export interface SentCopyOptions {
   gmailPollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Path of the Sent mailbox configured for an address; default asks Mail.app. */
+  accountSentMailbox?: (
+    address: string,
+    host: string
+  ) => string | undefined | Promise<string | undefined>;
 }
 
 /** Gmail's SMTP auto-files every submitted message into [Gmail]/Sent Mail. */
@@ -2756,15 +2764,37 @@ export async function imapAppendSentCopy(
   const messageId = extractRawMessageId(raw);
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
+  // An injected connection (tests) never asks the real Mail.app.
+  const accountSentMailbox =
+    opts.accountSentMailbox ?? (deps.connect ? () => undefined : mailAccountSentMailbox);
   try {
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
-      const path = await resolveMailboxPath(client, "sent", "list");
+      // One mailbox the server itself flags \Sent decides. Otherwise (a server
+      // may hold both "Sent" and "Sent Messages") the account's own setting in
+      // Mail breaks the tie, and without an answer the name resolves. Counted
+      // on the raw LIST flags: imapflow gives `specialUse` to one mailbox only,
+      // and guesses it from the name when no mailbox is flagged.
+      const listed = await client.list().catch(() => undefined);
+      const boxes = listed ?? [];
+      const flagged = boxes.filter((b) => b.specialUse?.toLowerCase() === "\\sent");
+      const advertised = boxes.filter((b) => b.flags?.has("\\Sent"));
+      const path =
+        (advertised.length === 1
+          ? advertised[0].path
+          : listed && configuredSentPath(boxes, await accountSentMailbox(smtpUser, cfg.host))) ||
+        (await resolveMailboxPath(client, "sent", "list", listed));
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? (opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS) : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
-        if (await sentCopyPresent(client, path, messageId, budget, interval, sleep, now)) {
-          return { attempted: true, success: true, mailbox: path, alreadyFiled: true };
+        // A server that files its own copy does it in \Sent or in the mailbox
+        // named Sent, and either may not be `path`. Only the first is polled.
+        const special = flagged[0]?.path ?? path;
+        const named = await resolveMailboxPath(client, "sent", "list", listed).catch(() => path);
+        for (const [i, box] of [...new Set([special, path, named])].entries()) {
+          if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep, now)) {
+            return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
+          }
         }
       }
       const res = await client.append(path, raw, ["\\Seen"]);
@@ -2774,6 +2804,121 @@ export async function imapAppendSentCopy(
   } catch (e) {
     return { attempted: true, success: false, error: errText(e) };
   }
+}
+
+/**
+ * `/`-joined path of the mailbox Mail.app has configured as Sent for the account
+ * that owns `address`, preferring the account logged in as it on `host` (an
+ * Apple ID account can share the login), then any login, then an alias.
+ * Undefined when Mail is not running, has no such account or cannot be asked.
+ * Asked without blocking the event loop and without a retry: a slow Mail must
+ * not hold up the server. An answer is kept for the life of the process, no
+ * answer for a minute, so a Mail that was closed or slow is asked again.
+ */
+export function mailAccountSentMailbox(
+  address: string,
+  host: string,
+  run: (script: string) => Promise<string> = runSentLookup
+): Promise<string | undefined> {
+  if (/["\\\r\n]/.test(address + host)) return Promise.resolve(undefined);
+  const key = `${address}\n${host}`;
+  let answer = sentLookups.get(key);
+  if (!answer) {
+    answer = run(sentLookupScript(address, host)).then(
+      (out) => out.trim() || undefined,
+      () => undefined
+    );
+    sentLookups.set(key, answer);
+    void answer.then((path) => {
+      if (!path) setTimeout(() => sentLookups.delete(key), SENT_LOOKUP_MISS_MS).unref();
+    });
+  }
+  return answer;
+}
+
+const sentLookups = new Map<string, Promise<string | undefined>>();
+const SENT_LOOKUP_MISS_MS = 60_000;
+
+const runSentLookup = (script: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    // Not execFile's `timeout`: after a blocked event loop it would destroy the
+    // stdout of a child that already answered. setImmediate lets I/O drain first.
+    const child = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error, stdout) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    const timer = setTimeout(() => setImmediate(() => child.kill("SIGKILL")), 2000);
+  });
+
+function sentLookupScript(address: string, host: string): string {
+  // `with timeout`, shorter than the kill: killing osascript alone leaves its
+  // events queued in Mail (#11). Each `try` lets the timeout (-1712) through.
+  const endTry = `on error _msg number _n
+if _n is -1712 then error _msg number _n
+end try`;
+  return `if application "Mail" is running then
+  with timeout of 1 seconds
+  tell application "Mail"
+    repeat with _pass from 1 to 3
+      repeat with _mb in mailboxes of sent mailbox
+        try
+          set _acct to account of _mb
+          if _pass is 3 then
+            set _hit to email addresses of _acct contains "${address}"
+          else
+            set _hit to user name of _acct is "${address}"
+            if _pass is 1 then set _hit to _hit and (server name of _acct is "${host}")
+          end if
+          if _hit then
+            set _path to name of _mb
+            set _box to missing value
+            try
+              set _box to container of _mb
+            ${endTry}
+            repeat while _box is not missing value
+              set _class to missing value
+              try
+                set _class to class of _box
+              ${endTry}
+              if _class is not mailbox and _class is not container then exit repeat
+              set _path to (name of _box) & "/" & _path
+              set _next to missing value
+              try
+                set _next to container of _box
+              ${endTry}
+              set _box to _next
+            end repeat
+            return _path
+          end if
+        ${endTry}
+      end repeat
+    end repeat
+  end tell
+  end timeout
+end if
+return ""`;
+}
+
+/**
+ * The server's own path for Mail's `/`-joined mailbox path: a byte-exact match,
+ * else the only mailbox with that path, else the only one with it under INBOX
+ * (Mail hides an `INBOX` path prefix). Never matched by leaf name.
+ */
+function configuredSentPath(
+  boxes: readonly (ImapMailboxListing & { delimiter?: string })[],
+  mailPath: string | undefined
+): string | undefined {
+  if (!mailPath) return undefined;
+  const exact = boxes.find((b) => b.path === mailPath);
+  if (exact) return exact.path;
+  for (const wanted of [mailPath, `INBOX/${mailPath}`].map(mailboxNameKey)) {
+    const hits = boxes.filter(
+      (b) => mailboxNameKey(b.delimiter ? b.path.split(b.delimiter).join("/") : b.path) === wanted
+    );
+    if (hits.length) return hits.length === 1 ? hits[0].path : undefined;
+  }
+  return undefined;
 }
 
 /** Search `path` for `messageId`, re-checking every `interval` ms until

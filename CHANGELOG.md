@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [2.20.81] - 2026-12-17
+
+### Fixed
+
+- **The Sent copy of an SMTP send is filed in the mailbox Mail.app uses as Sent for the account.** The copy was filed in the mailbox literally named `Sent` whenever one existed, so on an account that has both `Sent` and Apple Mail's `Sent Messages` it landed in a folder Mail does not show as Sent, while AppleScript sends went to `Sent Messages`. A mailbox the server alone flags `\Sent` is used as is. When the server flags none, or several, Mail is asked once per account (asynchronously, 2 s cap) for its configured Sent mailbox, matched on the server by full path. When Mail is not running or names no listed mailbox, the previous resolution applies. `build/` is regenerated.
+
 ## [2.20.80] - 2026-12-16
 
 ### Security

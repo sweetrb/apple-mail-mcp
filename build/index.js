@@ -68180,6 +68180,7 @@ __export(imapClient_exports, {
   isImapAccount: () => isImapAccount,
   listImapAccountLabels: () => listImapAccountLabels,
   listImapFromErrors: () => listImapFromErrors,
+  mailAccountSentMailbox: () => mailAccountSentMailbox,
   mailFlagBitsFor: () => mailFlagBitsFor,
   mailFlagColorIndex: () => mailFlagColorIndex,
   matchMailbox: () => matchMailbox,
@@ -68195,6 +68196,7 @@ __export(imapClient_exports, {
   unscopedSearchOffsetError: () => unscopedSearchOffsetError
 });
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 function encodeImapId(account, path3, uid) {
   const payload = Buffer.from(JSON.stringify({ a: account, p: path3, u: uid }), "utf8").toString(
     "base64url"
@@ -68415,11 +68417,11 @@ function staticMailboxAlias(mailbox) {
   };
   return map3[mailbox.trim().toLowerCase()] ?? mailbox;
 }
-async function resolveMailboxPath(client, mailbox, _mode) {
+async function resolveMailboxPath(client, mailbox, _mode, listing) {
   if (!mailbox) return "INBOX";
   let boxes;
   try {
-    boxes = await client.list();
+    boxes = listing ?? await client.list();
   } catch {
     return staticMailboxAlias(mailbox);
   }
@@ -69410,15 +69412,24 @@ async function imapAppendSentCopy(smtpUser, raw, deps = {}, opts = {}) {
   const messageId = extractRawMessageId(raw);
   const sleep2 = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
+  const accountSentMailbox = opts.accountSentMailbox ?? (deps.connect ? () => void 0 : mailAccountSentMailbox);
   try {
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
-      const path3 = await resolveMailboxPath(client, "sent", "list");
+      const listed = await client.list().catch(() => void 0);
+      const boxes = listed ?? [];
+      const flagged = boxes.filter((b) => b.specialUse?.toLowerCase() === "\\sent");
+      const advertised = boxes.filter((b) => b.flags?.has("\\Sent"));
+      const path3 = (advertised.length === 1 ? advertised[0].path : listed && configuredSentPath(boxes, await accountSentMailbox(smtpUser, cfg.host))) || await resolveMailboxPath(client, "sent", "list", listed);
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
-        if (await sentCopyPresent(client, path3, messageId, budget, interval, sleep2, now)) {
-          return { attempted: true, success: true, mailbox: path3, alreadyFiled: true };
+        const special = flagged[0]?.path ?? path3;
+        const named = await resolveMailboxPath(client, "sent", "list", listed).catch(() => path3);
+        for (const [i, box] of [.../* @__PURE__ */ new Set([special, path3, named])].entries()) {
+          if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep2, now)) {
+            return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
+          }
         }
       }
       const res = await client.append(path3, raw, ["\\Seen"]);
@@ -69428,6 +69439,81 @@ async function imapAppendSentCopy(smtpUser, raw, deps = {}, opts = {}) {
   } catch (e) {
     return { attempted: true, success: false, error: errText2(e) };
   }
+}
+function mailAccountSentMailbox(address, host, run2 = runSentLookup) {
+  if (/["\\\r\n]/.test(address + host)) return Promise.resolve(void 0);
+  const key = `${address}
+${host}`;
+  let answer = sentLookups.get(key);
+  if (!answer) {
+    answer = run2(sentLookupScript(address, host)).then(
+      (out) => out.trim() || void 0,
+      () => void 0
+    );
+    sentLookups.set(key, answer);
+    void answer.then((path3) => {
+      if (!path3) setTimeout(() => sentLookups.delete(key), SENT_LOOKUP_MISS_MS).unref();
+    });
+  }
+  return answer;
+}
+function sentLookupScript(address, host) {
+  const endTry = `on error _msg number _n
+if _n is -1712 then error _msg number _n
+end try`;
+  return `if application "Mail" is running then
+  with timeout of 1 seconds
+  tell application "Mail"
+    repeat with _pass from 1 to 3
+      repeat with _mb in mailboxes of sent mailbox
+        try
+          set _acct to account of _mb
+          if _pass is 3 then
+            set _hit to email addresses of _acct contains "${address}"
+          else
+            set _hit to user name of _acct is "${address}"
+            if _pass is 1 then set _hit to _hit and (server name of _acct is "${host}")
+          end if
+          if _hit then
+            set _path to name of _mb
+            set _box to missing value
+            try
+              set _box to container of _mb
+            ${endTry}
+            repeat while _box is not missing value
+              set _class to missing value
+              try
+                set _class to class of _box
+              ${endTry}
+              if _class is not mailbox and _class is not container then exit repeat
+              set _path to (name of _box) & "/" & _path
+              set _next to missing value
+              try
+                set _next to container of _box
+              ${endTry}
+              set _box to _next
+            end repeat
+            return _path
+          end if
+        ${endTry}
+      end repeat
+    end repeat
+  end tell
+  end timeout
+end if
+return ""`;
+}
+function configuredSentPath(boxes, mailPath) {
+  if (!mailPath) return void 0;
+  const exact = boxes.find((b) => b.path === mailPath);
+  if (exact) return exact.path;
+  for (const wanted of [mailPath, `INBOX/${mailPath}`].map(mailboxNameKey)) {
+    const hits = boxes.filter(
+      (b) => mailboxNameKey(b.delimiter ? b.path.split(b.delimiter).join("/") : b.path) === wanted
+    );
+    if (hits.length) return hits.length === 1 ? hits[0].path : void 0;
+  }
+  return void 0;
 }
 async function sentCopyPresent(client, path3, messageId, budget, interval, sleep2, now) {
   const deadline = now() + budget;
@@ -70591,7 +70677,7 @@ async function imapThread(id, deps = {}, limit = 50) {
     true
   );
 }
-var import_imapflow, IMAP_ENV, ImapCallStopped, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
+var import_imapflow, IMAP_ENV, ImapCallStopped, defaultConnect, SPECIAL_USE_ALIASES, NOT_DELETED, LARGE_MAILBOX_MESSAGES, FIRST_SEARCH_WINDOW, MAX_WINDOW, MAX_UNSCOPED_SEARCH_DEPTH, COLOR_FETCH_CHUNK, ROW_QUERY, ROW_QUERY_NO_STRUCTURE, ROW_QUERY_HEADERS_ONLY, DELETED_MARGIN, poolConnect, pools, connecting, SENT_COPY_GMAIL_POLL_MS, SENT_COPY_GMAIL_POLL_INTERVAL_MS, GMAIL_HOST, sentLookups, SENT_LOOKUP_MISS_MS, runSentLookup, MAX_COMPOSE_SOURCE_BYTES, MAX_RFC822_INLINE_BYTES, MAX_RFC822_FILE_BYTES, HEADER_WINDOW_BYTES, MAIL_FLAG_BITS, FLAG_COLOR_NAMES, imapMarkRead, imapMarkUnread, FALLBACK_TRASH_PATH, BASE64_TAIL_WINDOW, QP_EXACT_MAX_BYTES, AttachmentSizeLimitError, imapBatchMarkRead, imapBatchMarkUnread, imapBatchFlag, imapBatchUnflag, imapBatchDelete;
 var init_imapClient = __esm({
   "src/services/imapClient.ts"() {
     "use strict";
@@ -70710,6 +70796,16 @@ var init_imapClient = __esm({
     SENT_COPY_GMAIL_POLL_MS = 3e3;
     SENT_COPY_GMAIL_POLL_INTERVAL_MS = 500;
     GMAIL_HOST = /(^|\.)(gmail|googlemail)\.com$/i;
+    sentLookups = /* @__PURE__ */ new Map();
+    SENT_LOOKUP_MISS_MS = 6e4;
+    runSentLookup = (script) => new Promise((resolve5, reject) => {
+      const child = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error63, stdout) => {
+        clearTimeout(timer);
+        if (error63) reject(error63);
+        else resolve5(stdout);
+      });
+      const timer = setTimeout(() => setImmediate(() => child.kill("SIGKILL")), 2e3);
+    });
     MAX_COMPOSE_SOURCE_BYTES = 25 * 1024 * 1024;
     MAX_RFC822_INLINE_BYTES = 6 * 1024 * 1024;
     MAX_RFC822_FILE_BYTES = MAX_COMPOSE_SOURCE_BYTES;

@@ -11,6 +11,7 @@ import {
   imapDeleteMailbox,
   imapRenameMailbox,
   imapAppendSentCopy,
+  mailAccountSentMailbox,
   extractRawMessageId,
   isGmailHost,
   encodeImapId,
@@ -1088,6 +1089,153 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
       content: "raw mime source",
       flags: ["\\Seen"],
     });
+  });
+
+  it.each<[string | undefined, string]>([
+    ["Sent Messages", "Sent Messages"],
+    ["Sent", "Sent"],
+    ["INBOX/Elements enviats", "INBOX/Elements enviats"],
+    // Mail cannot be asked, or names a mailbox the server does not list.
+    [undefined, "Sent"],
+    ["Gone", "Sent"],
+  ])("with %s configured as the account's Sent in Mail, files in %s", async (name, expected) => {
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "Sent", name: "Sent", specialUse: "\\Sent" },
+        { path: "Sent Messages", name: "Sent Messages" },
+        { path: "INBOX/Elements enviats", name: "Elements enviats" },
+      ],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "raw",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => name }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: expected });
+  });
+
+  it("uses the only mailbox the server flags \\Sent, on one LIST, without asking Mail", async () => {
+    const list = vi.fn(async () => [
+      { path: "Sent", name: "Sent" },
+      {
+        path: "Sent Messages",
+        name: "Sent Messages",
+        specialUse: "\\Sent",
+        flags: new Set(["\\Sent"]),
+      },
+    ]);
+    const accountSentMailbox = vi.fn(() => "Sent");
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list,
+      search: async () => [],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: { ...cfg, host: "imap.example.com" }, connect: async () => client },
+      { accountSentMailbox }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent Messages" });
+    expect(accountSentMailbox).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks Mail when the server flags several mailboxes \\Sent", async () => {
+    const flags = new Set(["\\Sent"]);
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      // imapflow gives `specialUse` to one of them only.
+      list: async () => [
+        { path: "Sent", name: "Sent", specialUse: "\\Sent", flags },
+        { path: "Sent Messages", name: "Sent Messages", flags },
+      ],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "raw",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages" }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent Messages" });
+  });
+
+  it("asks Mail for the Sent mailbox once per address and host, and after a failure only a minute later", async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(async () => "Sent Messages\n");
+    expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
+    expect(await mailAccountSentMailbox("once@example.com", "h", run)).toBe("Sent Messages");
+    expect(run).toHaveBeenCalledTimes(1);
+    const failing = vi.fn(async () => Promise.reject(new Error("timed out")));
+    expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
+    expect(await mailAccountSentMailbox("slow@example.com", "h", failing)).toBeUndefined();
+    expect(failing).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await mailAccountSentMailbox("slow@example.com", "h", failing);
+    expect(failing).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("does not append when the server filed its copy in \\Sent and Mail names another mailbox", async () => {
+    let selected = "";
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent" },
+        { path: "Sent Messages", name: "Sent Messages" },
+      ],
+      getMailboxLock: async (path: string) => {
+        selected = path;
+        return { release: () => undefined };
+      },
+      search: async () => (selected === "[Gmail]/Sent Mail" ? [7] : []),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages", gmailPollMs: 0 }
+    );
+    expect(r).toEqual({
+      attempted: true,
+      success: true,
+      mailbox: "[Gmail]/Sent Mail",
+      alreadyFiled: true,
+    });
+  });
+
+  it("does not append when the server filed its copy in a Sent mailbox it does not flag", async () => {
+    let selected = "";
+    let appended = 0;
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "Sent", name: "Sent" },
+        { path: "Sent Messages", name: "Sent Messages", specialUse: "\\Sent" },
+      ],
+      getMailboxLock: async (path: string) => {
+        selected = path;
+        return { release: () => undefined };
+      },
+      search: async () => (selected === "Sent" ? [7] : []),
+      append: async (path: string) => {
+        appended++;
+        return { destination: path };
+      },
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: { ...cfg, host: "imap.example.com" }, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages" }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent", alreadyFiled: true });
+    expect(appended).toBe(0);
   });
 
   it("reports a server-rejected APPEND as a failure, not a thrown error", async () => {
