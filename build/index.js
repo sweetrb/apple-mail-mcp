@@ -70799,12 +70799,12 @@ var init_imapClient = __esm({
     sentLookups = /* @__PURE__ */ new Map();
     SENT_LOOKUP_MISS_MS = 6e4;
     runSentLookup = (script) => new Promise((resolve5, reject) => {
-      execFile(
-        "osascript",
-        ["-e", script],
-        { timeout: 2e3, killSignal: "SIGKILL", encoding: "utf8" },
-        (error63, stdout) => error63 ? reject(error63) : resolve5(stdout)
-      );
+      const child = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error63, stdout) => {
+        clearTimeout(timer);
+        if (error63) reject(error63);
+        else resolve5(stdout);
+      });
+      const timer = setTimeout(() => setImmediate(() => child.kill("SIGKILL")), 2e3);
     });
     MAX_COMPOSE_SOURCE_BYTES = 25 * 1024 * 1024;
     MAX_RFC822_INLINE_BYTES = 6 * 1024 * 1024;

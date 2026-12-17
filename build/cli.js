@@ -62933,12 +62933,12 @@ var init_imapClient = __esm({
     sentLookups = /* @__PURE__ */ new Map();
     SENT_LOOKUP_MISS_MS = 6e4;
     runSentLookup = (script) => new Promise((resolve4, reject) => {
-      execFile(
-        "osascript",
-        ["-e", script],
-        { timeout: 2e3, killSignal: "SIGKILL", encoding: "utf8" },
-        (error2, stdout) => error2 ? reject(error2) : resolve4(stdout)
-      );
+      const child = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error2, stdout) => {
+        clearTimeout(timer);
+        if (error2) reject(error2);
+        else resolve4(stdout);
+      });
+      const timer = setTimeout(() => setImmediate(() => child.kill("SIGKILL")), 2e3);
     });
     MAX_COMPOSE_SOURCE_BYTES = 25 * 1024 * 1024;
     MAX_RFC822_INLINE_BYTES = 6 * 1024 * 1024;

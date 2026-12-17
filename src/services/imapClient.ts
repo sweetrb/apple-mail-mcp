@@ -2841,12 +2841,14 @@ const SENT_LOOKUP_MISS_MS = 60_000;
 
 const runSentLookup = (script: string): Promise<string> =>
   new Promise((resolve, reject) => {
-    execFile(
-      "osascript",
-      ["-e", script],
-      { timeout: 2000, killSignal: "SIGKILL", encoding: "utf8" },
-      (error, stdout) => (error ? reject(error) : resolve(stdout))
-    );
+    // Not execFile's `timeout`: after a blocked event loop it would destroy the
+    // stdout of a child that already answered. setImmediate lets I/O drain first.
+    const child = execFile("osascript", ["-e", script], { encoding: "utf8" }, (error, stdout) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    const timer = setTimeout(() => setImmediate(() => child.kill("SIGKILL")), 2000);
   });
 
 function sentLookupScript(address: string, host: string): string {
