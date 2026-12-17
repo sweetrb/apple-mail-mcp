@@ -61592,8 +61592,11 @@ ${host}`;
   return answer;
 }
 function sentLookupScript(address, host) {
+  const endTry = `on error _msg number _n
+if _n is -1712 then error _msg number _n
+end try`;
   return `if application "Mail" is running then
-  with timeout of 2 seconds
+  with timeout of 1 seconds
   tell application "Mail"
     repeat with _pass from 1 to 3
       repeat with _mb in mailboxes of sent mailbox
@@ -61610,23 +61613,23 @@ function sentLookupScript(address, host) {
             set _box to missing value
             try
               set _box to container of _mb
-            end try
+            ${endTry}
             repeat while _box is not missing value
               set _class to missing value
               try
                 set _class to class of _box
-              end try
+              ${endTry}
               if _class is not mailbox and _class is not container then exit repeat
               set _path to (name of _box) & "/" & _path
               set _next to missing value
               try
                 set _next to container of _box
-              end try
+              ${endTry}
               set _box to _next
             end repeat
             return _path
           end if
-        end try
+        ${endTry}
       end repeat
     end repeat
   end tell
