@@ -40,6 +40,7 @@ import { ImapFlow } from "imapflow";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { readKeychainPassword } from "@/services/smtpMailer.js";
 import { SETUP_HINT } from "@/utils/docsUrls.js";
+import { executeAppleScript } from "@/utils/applescript.js";
 import { sameAttachmentName } from "@/utils/attachmentName.js";
 import { mailboxNameKey, nfc } from "@/utils/mailboxName.js";
 import { locationSuffix } from "@/utils/messageLocation.js";
@@ -2710,6 +2711,8 @@ export interface SentCopyOptions {
   gmailPollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Path of the Sent mailbox configured for an address; default asks Mail.app. */
+  accountSentMailbox?: (address: string, host: string) => string | undefined;
 }
 
 /** Gmail's SMTP auto-files every submitted message into [Gmail]/Sent Mail. */
@@ -2756,9 +2759,18 @@ export async function imapAppendSentCopy(
   const messageId = extractRawMessageId(raw);
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
+  // An injected connection (tests) never asks the real Mail.app.
+  const accountSentMailbox =
+    opts.accountSentMailbox ?? (deps.connect ? () => undefined : mailAccountSentMailbox);
   try {
     return await withClient({ ...deps, account: deps.account ?? smtpUser }, async (client, cfg) => {
-      const path = await resolveMailboxPath(client, "sent", "list");
+      // The account's own setting in Mail decides: a server may hold both
+      // "Sent" and "Sent Messages". Without an answer, resolve by name.
+      const path =
+        configuredSentPath(
+          await client.list().catch(() => []),
+          accountSentMailbox(smtpUser, cfg.host)
+        ) ?? (await resolveMailboxPath(client, "sent", "list"));
       if (messageId) {
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? (opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS) : 0;
@@ -2774,6 +2786,80 @@ export async function imapAppendSentCopy(
   } catch (e) {
     return { attempted: true, success: false, error: errText(e) };
   }
+}
+
+/**
+ * `/`-joined path of the mailbox Mail.app has configured as Sent for the account
+ * that owns `address`, preferring the account logged in as it on `host` (an
+ * Apple ID account can share the login), then any login, then an alias.
+ * Undefined when Mail is not running, has no such account or cannot be asked.
+ */
+function mailAccountSentMailbox(address: string, host: string): string | undefined {
+  if (/["\\\r\n]/.test(address + host)) return undefined;
+  const res = executeAppleScript(
+    `if application "Mail" is running then
+  tell application "Mail"
+    repeat with _pass from 1 to 3
+      repeat with _mb in mailboxes of sent mailbox
+        try
+          set _acct to account of _mb
+          if _pass is 3 then
+            set _hit to email addresses of _acct contains "${address}"
+          else
+            set _hit to user name of _acct is "${address}"
+            if _pass is 1 then set _hit to _hit and (server name of _acct is "${host}")
+          end if
+          if _hit then
+            set _path to name of _mb
+            set _box to missing value
+            try
+              set _box to container of _mb
+            end try
+            repeat while _box is not missing value
+              set _class to missing value
+              try
+                set _class to class of _box
+              end try
+              if _class is not mailbox and _class is not container then exit repeat
+              set _path to (name of _box) & "/" & _path
+              set _next to missing value
+              try
+                set _next to container of _box
+              end try
+              set _box to _next
+            end repeat
+            return _path
+          end if
+        end try
+      end repeat
+    end repeat
+  end tell
+end if
+return ""`,
+    { timeoutMs: 8000, maxRetries: 1 }
+  );
+  return (res.success && res.output.trim()) || undefined;
+}
+
+/**
+ * The server's own path for Mail's `/`-joined mailbox path: a byte-exact match,
+ * else the only mailbox with that path, else the only one with it under INBOX
+ * (Mail hides an `INBOX` path prefix). Never matched by leaf name.
+ */
+function configuredSentPath(
+  boxes: readonly (ImapMailboxListing & { delimiter?: string })[],
+  mailPath: string | undefined
+): string | undefined {
+  if (!mailPath) return undefined;
+  const exact = boxes.find((b) => b.path === mailPath);
+  if (exact) return exact.path;
+  for (const wanted of [mailPath, `INBOX/${mailPath}`].map(mailboxNameKey)) {
+    const hits = boxes.filter(
+      (b) => mailboxNameKey(b.delimiter ? b.path.split(b.delimiter).join("/") : b.path) === wanted
+    );
+    if (hits.length) return hits.length === 1 ? hits[0].path : undefined;
+  }
+  return undefined;
 }
 
 /** Search `path` for `messageId`, re-checking every `interval` ms until

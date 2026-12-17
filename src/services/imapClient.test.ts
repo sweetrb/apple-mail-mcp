@@ -1090,6 +1090,32 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     });
   });
 
+  it.each<[string | undefined, string]>([
+    ["Sent Messages", "Sent Messages"],
+    ["Sent", "Sent"],
+    ["INBOX/Elements enviats", "INBOX/Elements enviats"],
+    // Mail cannot be asked, or names a mailbox the server does not list.
+    [undefined, "Sent"],
+    ["Gone", "Sent"],
+  ])("with %s configured as the account's Sent in Mail, files in %s", async (name, expected) => {
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "Sent", name: "Sent", specialUse: "\\Sent" },
+        { path: "Sent Messages", name: "Sent Messages" },
+        { path: "INBOX/Elements enviats", name: "Elements enviats" },
+      ],
+      append: async (path: string) => ({ destination: path }),
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "raw",
+      { config: cfg, connect: async () => client },
+      { accountSentMailbox: () => name }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: expected });
+  });
+
   it("reports a server-rejected APPEND as a failure, not a thrown error", async () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
