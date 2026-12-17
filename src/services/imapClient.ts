@@ -2774,10 +2774,11 @@ export async function imapAppendSentCopy(
         const gmail = isGmailHost(cfg.host) || isGmailHost(opts.smtpHost);
         const budget = gmail ? (opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS) : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
-        // A server that files its own copy does it in \Sent, which may not be
-        // `path`. Only that first mailbox is polled.
+        // A server that files its own copy does it in \Sent or in the mailbox
+        // named Sent, and either may not be `path`. Only the first is polled.
         const special = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent")?.path ?? path;
-        for (const [i, box] of [...new Set([special, path])].entries()) {
+        const named = await resolveMailboxPath(client, "sent", "list").catch(() => path);
+        for (const [i, box] of [...new Set([special, path, named])].entries()) {
           if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep, now)) {
             return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
           }

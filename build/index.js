@@ -69681,7 +69681,8 @@ async function imapAppendSentCopy(smtpUser, raw, deps = {}, opts = {}) {
         const budget = gmail ? opts.gmailPollMs ?? SENT_COPY_GMAIL_POLL_MS : 0;
         const interval = Math.max(1, opts.gmailPollIntervalMs ?? SENT_COPY_GMAIL_POLL_INTERVAL_MS);
         const special = boxes.find((b) => b.specialUse?.toLowerCase() === "\\sent")?.path ?? path3;
-        for (const [i, box] of [.../* @__PURE__ */ new Set([special, path3])].entries()) {
+        const named = await resolveMailboxPath(client, "sent", "list").catch(() => path3);
+        for (const [i, box] of [.../* @__PURE__ */ new Set([special, path3, named])].entries()) {
           if (await sentCopyPresent(client, box, messageId, i ? 0 : budget, interval, sleep2, now)) {
             return { attempted: true, success: true, mailbox: box, alreadyFiled: true };
           }

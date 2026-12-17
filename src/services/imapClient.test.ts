@@ -1144,6 +1144,35 @@ describe("imapAppendSentCopy (#220 SMTP Sent-folder copy)", () => {
     });
   });
 
+  it("does not append when the server filed its copy in a Sent mailbox it does not flag", async () => {
+    let selected = "";
+    let appended = 0;
+    const client: ImapClientLike = {
+      ...makeClient([], {}),
+      list: async () => [
+        { path: "Sent", name: "Sent" },
+        { path: "Sent Messages", name: "Sent Messages", specialUse: "\\Sent" },
+      ],
+      getMailboxLock: async (path: string) => {
+        selected = path;
+        return { release: () => undefined };
+      },
+      search: async () => (selected === "Sent" ? [7] : []),
+      append: async (path: string) => {
+        appended++;
+        return { destination: path };
+      },
+    };
+    const r = await imapAppendSentCopy(
+      "rob@example.com",
+      "Message-ID: <a@b>\r\n\r\nx",
+      { config: { ...cfg, host: "imap.example.com" }, connect: async () => client },
+      { accountSentMailbox: () => "Sent Messages" }
+    );
+    expect(r).toEqual({ attempted: true, success: true, mailbox: "Sent", alreadyFiled: true });
+    expect(appended).toBe(0);
+  });
+
   it("reports a server-rejected APPEND as a failure, not a thrown error", async () => {
     const client: ImapClientLike = {
       ...makeClient([], {}),
