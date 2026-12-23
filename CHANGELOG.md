@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [2.20.81] - 2026-12-23
+
+### Security
+
+- **Updated `nodemailer` to 10.6.7** (GHSA-2rr7-3r8j-j22f and related address-parser fixes): an address entry holding a second `@`, or two mailboxes with no comma between them, now names no recipient instead of being delivered to one of them.
+- **Raised the `hono` override floor to `>=4.13.26 <5`** (GHSA-fchq-xxfc-3c5m, low: AWS Lambda adapters did not check the `Host` header). Reached via `@modelcontextprotocol/sdk`; this stdio server does not ship the affected adapters.
+
+### Changed
+- Dependency bump via Dependabot; committed bundle rebuilt. (automated)
+
 ## [2.20.80] - 2026-12-16
 
 ### Security

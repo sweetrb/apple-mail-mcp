@@ -150,7 +150,9 @@ overrides:
   # 4.13.16 published 2026-11-01T03:04Z; the 7-day soak cleared
   # 2026-11-08T03:04Z -- no minimumReleaseAgeExclude was used. Raised ^4.13.5 ->
   # ">=4.13.16 <5": two-sided per-major like fast-uri, never an exact pin.
-  hono: ">=4.13.16 <5"
+  # 2026-12-23: GHSA-fchq-xxfc-3c5m (low), fixed in 4.13.26 (published 2026-12-12,
+  # past the 7-day soak). Raised >=4.13.16 -> >=4.13.26.
+  hono: ">=4.13.26 <5"
   # GHSA-5p4m-2wfm-xmqj (high): quadratic CPU consumption resolving !!omap,
   # fixed in 4.3.1 — the CVE-2026-59870 fix was never backported to the 3.x line.
   # This entry already existed as `^4.2.0`, a floor for an earlier advisory, and
