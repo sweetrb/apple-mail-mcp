@@ -64,14 +64,16 @@ export function messageSummary(m: Message): Record<string, unknown> {
  * messages read through Mail.app: `  - ID: … | date | subject (from: sender)`,
  * then the read state when `readState` is set. Each line also says which
  * mailbox and account the message is in, unless the call named one mailbox of
- * one account and every message is in it. (A Gmail-style INBOX is read from
- * All Mail and Important, so naming both is not always enough.)
+ * one account and every message is in it. (An empty Gmail INBOX is read from
+ * All Mail, so naming both is not always enough.)
  */
 export function formatMessageLines(
   messages: Message[],
   opts: { readState: boolean; mailbox?: string; account?: string }
 ): string {
-  const located = !(opts.mailbox && opts.account) || spansLocations(messages);
+  const isInbox = (name?: string) => name?.trim().toLowerCase() === "inbox";
+  const notFromInbox = isInbox(opts.mailbox) && messages.some((m) => !isInbox(m.mailbox));
+  const located = !(opts.mailbox && opts.account) || spansLocations(messages) || notFromInbox;
   return messages
     .map(
       (m) =>
