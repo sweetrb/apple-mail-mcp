@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+## [2.20.82] - 2026-12-28
+
+### Fixed
+
+- **`list-messages`, `search-messages` and `get-thread` scoped to a Gmail account's `INBOX` read `[Gmail]/All Mail` and `[Gmail]/Important` instead.** The redirect (#77, #99, #351) assumed that Mail's literal Gmail INBOX is an empty shell. On macOS 27.3 with Mail 16.0 it holds the inbox, so these calls returned the contents of those mailboxes instead of the inbox, and recorded each id as living in the other mailbox, so a following `move-message` acted on that copy. `INBOX` now means the literal INBOX on every account. Only when it holds 0 messages on a verified Gmail host is `[Gmail]/All Mail` read instead (no longer Important), and the rows (in the text output too) and remembered ids then name `[Gmail]/All Mail`. An INBOX whose count can't be read is not treated as empty.
+- **That fallback now respects `APPLE_MAIL_MAX_SEARCH_MAILBOX`.** The redirect read All Mail whatever its size, which on a very large one ran into the timeout and left Mail busy long after the call had returned. An All Mail above the limit is now skipped and named in `skippedLargeMailboxes`, with `partial: true`. `get-mail-stats` is unchanged.
+
 ## [2.20.81] - 2026-12-23
 
 ### Security

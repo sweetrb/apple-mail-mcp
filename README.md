@@ -353,6 +353,14 @@ To search inside a large mailbox, scope the call with `mailbox` (and ideally a
 to disable the guard and attempt every mailbox regardless of size).
 ([#24](https://github.com/sweetrb/apple-mail-mcp/issues/24))
 
+**An empty Gmail `INBOX` (AppleScript).** `INBOX` means the account's own INBOX.
+Some Mail releases leave a Gmail account's INBOX empty and show received mail only
+in `[Gmail]/All Mail`, so when INBOX holds 0 messages on a Gmail account,
+`search-messages` and `list-messages` read All Mail instead. All Mail also holds
+archived and sent mail; each result's `mailbox` says where it came from. The size
+threshold above applies to this fallback, so a large All Mail is reported in
+`skippedLargeMailboxes` rather than read.
+
 **Envelope Index search (opt-in, read-only).** For accounts with no IMAP config,
 set `APPLE_MAIL_MCP_ENVELOPE_INDEX=1` to answer header searches (`query`, `from`,
 `subject`, read/flagged state, dates, mailbox) from Mail's own on-disk Envelope Index

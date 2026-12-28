@@ -125,7 +125,29 @@ describe("formatMessageLines", () => {
     expect(text.split("\n")[1]).toMatch(/\[read\]$/);
   });
 
-  it("still says where when a named mailbox is read from several (a Gmail-style INBOX)", () => {
+  it("says where when INBOX was read from All Mail (an empty Gmail INBOX)", () => {
+    const allMail = [at("1", "[Gmail]/All Mail", "Google"), at("2", "[Gmail]/All Mail", "Google")];
+    const text = formatMessageLines(allMail, {
+      readState: false,
+      mailbox: "inbox",
+      account: "Google",
+    });
+    expect(where(text)).toEqual([
+      ' | in "[Gmail]/All Mail" (Google)',
+      ' | in "[Gmail]/All Mail" (Google)',
+    ]);
+  });
+
+  it("leaves the lines as they were when a mailbox was named by its short name", () => {
+    const text = formatMessageLines([at("1", "Clients/Work", "Google")], {
+      readState: false,
+      mailbox: "Work",
+      account: "Google",
+    });
+    expect(where(text)).toEqual([""]);
+  });
+
+  it("still says where when a named mailbox is read from several", () => {
     const gmailInbox = [
       at("1", "[Gmail]/All Mail", "Google"),
       at("2", "[Gmail]/Important", "Google"),

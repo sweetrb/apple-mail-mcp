@@ -1,18 +1,18 @@
 /**
  * Unit tests for the Gmail virtual-INBOX handling (BUG A).
  *
- * On a Gmail-style account the literal "INBOX" mailbox is an empty shell — real
- * received mail lives under the "All Mail"/"Important" special mailboxes (nested
- * in Mail.app's [Gmail] container, so they don't resolve via a flat
- * `mailbox "All Mail"` lookup and must be matched by `name of mb`). These tests
- * mock executeAppleScript, feed a receiving-server host and mailbox-name list, and assert:
- *   A1) INBOX-scoped search iterates the receiving set (not the empty INBOX),
- *       so it finds the messages an unscoped call reports; and a NON-Gmail
- *       account keeps the plain single-INBOX scan.
+ * INBOX means the literal INBOX on every account. On some Mail releases a Gmail
+ * account's literal INBOX is an empty shell and the received mail is only in
+ * "All Mail" (#77, #99), so an INBOX that holds 0 messages on a verified Gmail
+ * host is read from "All Mail" instead. These tests mock executeAppleScript, feed
+ * a receiving-server host, an INBOX count and a mailbox-name list, and assert:
+ *   A1) search-messages and list-messages read INBOX when it holds messages, and
+ *       record the listed ids as living there, so a following move acts on the
+ *       INBOX copy.
  *   A2) getRecentlyReceivedStats scans "All Mail" only for Gmail hosts.
- *   A3) list-messages gets the same INBOX-scoped redirect as search-messages
- *       (previously it did not, which is why list-messages and search-messages
- *       disagreed about a Gmail account's INBOX contents).
+ *   A3) search-messages and list-messages fall back to "All Mail" only for an
+ *       empty INBOX on a Gmail host, skip it when it is too large, and record
+ *       the ids as living in "All Mail".
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -44,25 +44,34 @@ import { AppleMailManager } from "@/services/appleMailManager.js";
 type ScriptResult = { success: boolean; output: string; error?: string };
 
 const FIELD_SEP = String.fromCharCode(31); // US — must match appleMailManager
-const RECORD_SEP = String.fromCharCode(30); // RS
+const GS = String.fromCharCode(29); // wraps the diagnostics separators there
 
 /** The last script that contains `needle`, or undefined. */
 const lastScript = (needle: string) => [...h.calls].reverse().find((s) => s.includes(needle));
 
+/** Path of the one mailbox the last search/list scan was bound to. */
+const scannedMailbox = () =>
+  /if _mbcPath is "([^"]*)"/.exec(lastScript("set outputText to") ?? "")?.[1];
+
 /**
- * Router that reports `mailboxNames` for the mailbox-name fetch and, for a
- * search/list scan, emits `searchOutput` as the payload. Everything else
- * returns empty success.
+ * Router that reports `mailboxNames` for the mailbox-name fetch, `inboxCount`
+ * (default: an empty INBOX) for the INBOX count and, for a search/list scan,
+ * emits `searchOutput` as the payload. Everything else returns empty success.
  */
 function makeRouter(opts: {
   mailboxNames: string[];
   searchOutput?: string;
   serverHost?: string;
   serverFailure?: boolean;
+  inboxCount?: string;
+  inboxCountFailure?: boolean;
 }): (script: string) => ScriptResult {
   return (script: string): ScriptResult => {
     if (script.includes("return server name of account")) {
       return { success: !opts.serverFailure, output: opts.serverHost ?? "" };
+    }
+    if (script.includes('return count of messages of mailbox "INBOX"')) {
+      return { success: !opts.inboxCountFailure, output: opts.inboxCount ?? "0" };
     }
     // fetchMailboxNames emits canonical paths after walking each container chain.
     if (script.includes("set end of mbNames to mbPath")) {
@@ -89,15 +98,13 @@ const GMAIL_MAILBOXES = [
 
 const NON_GMAIL_MAILBOXES = ["INBOX", "Sent", "Drafts", "Trash", "Archive"];
 
-// Void the unused-var lint for RECORD_SEP if a future row-set test needs it.
-void RECORD_SEP;
-
 beforeEach(() => {
   h.calls = [];
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("receiving-server cache shares the mailbox-name lifetime", () => {
@@ -113,9 +120,7 @@ describe("receiving-server cache shares the mailbox-name lifetime", () => {
       mgr.listMessages("INBOX", "Account", 50);
       expect(hostReads()).toHaveLength(1);
       expect(mailboxReads()).toHaveLength(1);
-      expect(lastScript("set outputText to")?.includes('"all mail"')).toBe(
-        serverHost === "imap.gmail.com"
-      );
+      expect(scannedMailbox()).toBe(serverHost === "imap.gmail.com" ? "All Mail" : "INBOX");
     }
   );
 
@@ -125,11 +130,11 @@ describe("receiving-server cache shares the mailbox-name lifetime", () => {
     h.router.fn = (script) => (script.includes('account "Google"') ? gmail : other)(script);
     const mgr = new AppleMailManager();
     mgr.searchMessages(undefined, "INBOX", "Google", 50);
-    expect(lastScript("set outputText to")).toContain('"all mail"');
+    expect(scannedMailbox()).toBe("All Mail");
     mgr.listMessages("INBOX", "Proton", 50);
-    expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
+    expect(scannedMailbox()).toBe("INBOX");
     mgr.listMessages("INBOX", "Google", 50);
-    expect(lastScript("set outputText to")).toContain('"all mail"');
+    expect(scannedMailbox()).toBe("All Mail");
     expect(hostReads()).toHaveLength(2);
   });
 
@@ -147,7 +152,7 @@ describe("receiving-server cache shares the mailbox-name lifetime", () => {
     mgr.listMessages("INBOX", "Account", 50);
     expect(hostReads()).toHaveLength(2);
     expect(mailboxReads()).toHaveLength(2);
-    expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
+    expect(scannedMailbox()).toBe("INBOX");
   });
 
   it("discards the host when mailbox structure invalidates the cache", () => {
@@ -161,7 +166,7 @@ describe("receiving-server cache shares the mailbox-name lifetime", () => {
     mgr.searchMessages(undefined, "INBOX", "Account", 50);
     expect(hostReads()).toHaveLength(2);
     expect(mailboxReads()).toHaveLength(2);
-    expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
+    expect(scannedMailbox()).toBe("INBOX");
   });
 
   it.each([false, true])(
@@ -174,232 +179,202 @@ describe("receiving-server cache shares the mailbox-name lifetime", () => {
       clock.mockReturnValue(61_000);
       h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverFailure, serverHost: " " });
       mgr.searchMessages(undefined, "INBOX", "Account", 50);
-      expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
+      expect(scannedMailbox()).toBe("INBOX");
       mgr.listMessages("INBOX", "Account", 50);
-      expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
+      expect(scannedMailbox()).toBe("INBOX");
       expect(hostReads()).toHaveLength(3);
       h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
       mgr.listMessages("INBOX", "Account", 50);
-      expect(lastScript("set outputText to")).toContain('"all mail"');
+      expect(scannedMailbox()).toBe("All Mail");
       expect(hostReads()).toHaveLength(4);
       expect(mailboxReads()).toHaveLength(2);
     }
   );
 });
 
-describe("A1: INBOX-scoped search on a Gmail-style account", () => {
-  it("scans the receiving set (All Mail / Important) by name, not the empty INBOX", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
+const GMAIL_PATHS = ["[Gmail]/Important", "[Gmail]/All Mail", "[Gmail]/Sent Mail", "INBOX", "Work"];
+const OTHER_PATHS = ["INBOX", "All Mail", "Sent", "Drafts", "Trash"];
 
-    mgr.searchMessages(undefined, "INBOX", "robert.b.sweet@gmail.com", 50);
+/** A row of a single-mailbox scan: it does not name its mailbox. */
+const ROW = [
+  "42",
+  "Hello",
+  "test@example.com",
+  "2026-10-30-1-5-48",
+  "",
+  "false",
+  "false",
+  "-1",
+  "false",
+].join(FIELD_SEP);
 
-    const scan = lastScript("set outputText to");
-    expect(scan).toBeDefined();
-    // Iterates mailboxes and matches by lowercased name — the Gmail receiving set.
-    expect(scan).toMatch(/repeat with mb in mailboxes/);
-    expect(scan).toContain('"all mail"');
-    expect(scan).toContain('"important"');
-    // Does NOT bind the single empty INBOX mailbox directly.
-    expect(scan).not.toMatch(/set theMailbox to mailbox "INBOX"/);
-  });
+// search-messages and list-messages must agree about what INBOX means.
+const TOOLS = {
+  "search-messages": (m: AppleMailManager, mailbox = "INBOX") =>
+    m.searchMessagesWithDiagnostics(undefined, mailbox, "Account", 50),
+  "list-messages": (m: AppleMailManager, mailbox = "INBOX") =>
+    m.listMessagesWithDiagnostics(mailbox, "Account", 50),
+};
 
-  it("case-insensitively treats 'inbox' as the inbox scope", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
+const inboxCounts = () =>
+  h.calls.filter((s) => s.includes('return count of messages of mailbox "INBOX"'));
 
-    mgr.searchMessages(undefined, "inbox", "robert.b.sweet@gmail.com", 50);
+describe.each(Object.entries(TOOLS))("%s scoped to INBOX", (_tool, read) => {
+  const gmail = { mailboxNames: GMAIL_PATHS, serverHost: "imap.gmail.com", searchOutput: ROW };
 
-    const scan = lastScript("set outputText to");
-    expect(scan).toContain('"all mail"');
-  });
+  describe("A1: reads the literal INBOX", () => {
+    it.each([
+      { label: "Gmail", serverHost: "imap.gmail.com", mailboxNames: GMAIL_PATHS },
+      { label: "Google Mail", serverHost: "imap.googlemail.com", mailboxNames: GMAIL_PATHS },
+      { label: "Gmail (flat names)", serverHost: "imap.gmail.com", mailboxNames: GMAIL_MAILBOXES },
+    ])("$label, when it holds messages, also on a repeat call", ({ serverHost, mailboxNames }) => {
+      h.router.fn = makeRouter({ mailboxNames, serverHost, inboxCount: "3", searchOutput: ROW });
+      const mgr = new AppleMailManager();
 
-  it("finds messages the receiving-set scan returns", () => {
-    // One row: id 100, in the nested All Mail mailbox.
-    const row = [
-      "100",
-      "Hello",
-      "a@b.com",
-      "2026-7-1-9-0-0",
-      "",
-      "false",
-      "false",
-      "-1",
-      "[Gmail]/All Mail",
-    ].join(FIELD_SEP);
-    h.router.fn = makeRouter({
-      mailboxNames: GMAIL_MAILBOXES,
-      serverHost: "imap.gmail.com",
-      searchOutput: row,
+      for (let pass = 0; pass < 2; pass++) {
+        const { messages, diagnostics } = read(mgr);
+        expect(scannedMailbox()).toBe("INBOX");
+        expect(messages.map(({ id, mailbox }) => ({ id, mailbox }))).toEqual([
+          { id: "42", mailbox: "INBOX" },
+        ]);
+        expect(diagnostics.partial).toBe(false);
+      }
     });
-    const mgr = new AppleMailManager();
 
-    const msgs = mgr.searchMessages(undefined, "INBOX", "robert.b.sweet@gmail.com", 50);
-
-    expect(msgs.map((m) => m.id)).toContain("100");
-    expect(msgs[0].mailbox).toBe("[Gmail]/All Mail");
-  });
-});
-
-describe("A1: INBOX-scoped search on a NON-Gmail account is unchanged", () => {
-  it("binds the single INBOX mailbox directly (no receiving-set iteration)", () => {
-    h.router.fn = makeRouter({ mailboxNames: NON_GMAIL_MAILBOXES });
-    const mgr = new AppleMailManager();
-
-    mgr.searchMessages(undefined, "INBOX", "rob@superiortech.io", 50);
-
-    const scan = lastScript("set outputText to");
-    expect(scan).toBeDefined();
-    expect(scan).toMatch(/if _mbcPath is "INBOX"/);
-    expect(scan).not.toContain('"all mail"');
-  });
-
-  it("a non-INBOX scope on a Gmail account still binds that mailbox directly", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
-
-    mgr.searchMessages(undefined, "Sent Mail", "robert.b.sweet@gmail.com", 50);
-
-    const scan = lastScript("set outputText to");
-    expect(scan).toMatch(/if _mbcPath is "Sent Mail"/);
-  });
-});
-
-describe("A3: INBOX-scoped list-messages on a Gmail-style account", () => {
-  it("scans the receiving set (All Mail / Important) by name, not the empty INBOX", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
-
-    mgr.listMessages("INBOX", "robert.b.sweet@gmail.com", 50);
-
-    const scan = lastScript("set outputText to");
-    expect(scan).toBeDefined();
-    expect(scan).toMatch(/repeat with mb in mailboxes/);
-    expect(scan).toContain('"all mail"');
-    expect(scan).toContain('"important"');
-    expect(scan).not.toMatch(/set theMailbox to mailbox "INBOX"/);
-  });
-
-  it("case-insensitively treats 'inbox' as the inbox scope", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
-
-    mgr.listMessages("inbox", "robert.b.sweet@gmail.com", 50);
-
-    const scan = lastScript("set outputText to");
-    expect(scan).toContain('"all mail"');
-  });
-
-  it("finds messages the receiving-set scan returns, and agrees with search-messages", () => {
-    // One row: id 100, canonical mailbox path, and attachment flag.
-    const row = [
-      "100",
-      "Hello",
-      "a@b.com",
-      "2026-7-1-9-0-0",
-      "",
-      "false",
-      "false",
-      "-1",
-      "[Gmail]/All Mail",
-      "false",
-    ].join(FIELD_SEP);
-    h.router.fn = makeRouter({
-      mailboxNames: GMAIL_MAILBOXES,
-      serverHost: "imap.gmail.com",
-      searchOutput: row,
+    it("treats lowercase 'inbox' the same way", () => {
+      h.router.fn = makeRouter({ ...gmail, inboxCount: "3" });
+      expect(read(new AppleMailManager(), "inbox").messages[0].mailbox).toBe("INBOX");
+      expect(scannedMailbox()).toBe("INBOX");
     });
-    const mgr = new AppleMailManager();
 
-    const msgs = mgr.listMessages("INBOX", "robert.b.sweet@gmail.com", 50);
+    it("puts no size limit on it", () => {
+      h.router.fn = makeRouter({ ...gmail, inboxCount: "9000" });
+      read(new AppleMailManager());
+      expect(scannedMailbox()).toBe("INBOX");
+      expect(lastScript("set outputText to")).not.toContain("if mbCount >");
+    });
 
-    expect(msgs.map((m) => m.id)).toContain("100");
-    expect(msgs[0].mailbox).toBe("[Gmail]/All Mail");
+    // Every router below reports an empty INBOX, so only the host gate, the
+    // missing "All Mail" or the unreadable count keeps the scan on INBOX.
+    it.each([
+      { label: "Proton Bridge", serverHost: "127.0.0.1" },
+      { label: "another IMAP provider", serverHost: "imap.example.com" },
+      { label: "a misleading host suffix", serverHost: "imap.gmail.com.example.com" },
+      { label: "an unavailable host", serverHost: "" },
+      { label: "a failed host query", serverHost: "imap.gmail.com", serverFailure: true },
+    ])("$label with an All Mail mailbox, even when INBOX is empty", (host) => {
+      h.router.fn = makeRouter({ mailboxNames: OTHER_PATHS, ...host });
+      read(new AppleMailManager());
+      expect(scannedMailbox()).toBe("INBOX");
+      expect(inboxCounts()).toHaveLength(0);
+    });
+
+    it("a Gmail account without an All Mail mailbox, even when INBOX is empty", () => {
+      h.router.fn = makeRouter({ mailboxNames: NON_GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
+      read(new AppleMailManager());
+      expect(scannedMailbox()).toBe("INBOX");
+    });
+
+    it.each([
+      { label: "an empty answer", inboxCount: "" },
+      { label: "a failed query", inboxCount: "0", inboxCountFailure: true },
+    ])("does not take an unreadable count for an empty INBOX ($label)", (count) => {
+      h.router.fn = makeRouter({ ...gmail, ...count });
+      read(new AppleMailManager());
+      expect(scannedMailbox()).toBe("INBOX");
+    });
+
+    it("leaves other mailboxes of a Gmail account alone", () => {
+      h.router.fn = makeRouter(gmail);
+      read(new AppleMailManager(), "[Gmail]/Sent Mail");
+      expect(scannedMailbox()).toBe("[Gmail]/Sent Mail");
+      expect(inboxCounts()).toHaveLength(0);
+    });
   });
-});
 
-describe("A3: INBOX-scoped list-messages on a NON-Gmail account is unchanged", () => {
-  it("binds the single INBOX mailbox directly (no receiving-set iteration)", () => {
-    h.router.fn = makeRouter({ mailboxNames: NON_GMAIL_MAILBOXES });
-    const mgr = new AppleMailManager();
+  describe("A3: falls back to All Mail for an empty INBOX on a Gmail host", () => {
+    it.each(["imap.gmail.com", "imap.googlemail.com"])("reads All Mail on %s", (serverHost) => {
+      h.router.fn = makeRouter({ ...gmail, serverHost });
 
-    mgr.listMessages("INBOX", "rob@superiortech.io", 50);
+      const { messages } = read(new AppleMailManager());
 
-    const scan = lastScript("set outputText to");
-    expect(scan).toBeDefined();
-    expect(scan).toMatch(/if _mbcPath is "INBOX"/);
-    expect(scan).not.toContain('"all mail"');
+      expect(scannedMailbox()).toBe("[Gmail]/All Mail");
+      expect(lastScript("set outputText to")).not.toMatch(/important/i);
+      expect(messages.map(({ id, mailbox }) => ({ id, mailbox }))).toEqual([
+        { id: "42", mailbox: "[Gmail]/All Mail" },
+      ]);
+    });
+
+    it("prefers Gmail's own All Mail over a label with the same leaf name", () => {
+      h.router.fn = makeRouter({ ...gmail, mailboxNames: ["Old/All Mail", ...GMAIL_PATHS] });
+      read(new AppleMailManager());
+      expect(scannedMailbox()).toBe("[Gmail]/All Mail");
+    });
+
+    it("returns to INBOX as soon as it holds messages", () => {
+      const mgr = new AppleMailManager();
+      h.router.fn = makeRouter(gmail);
+      read(mgr);
+      expect(scannedMailbox()).toBe("[Gmail]/All Mail");
+      h.router.fn = makeRouter({ ...gmail, inboxCount: "1" });
+      read(mgr);
+      expect(scannedMailbox()).toBe("INBOX");
+    });
+
+    it("counts All Mail before reading any of its messages", () => {
+      h.router.fn = makeRouter(gmail);
+      read(new AppleMailManager());
+      const script = lastScript("set outputText to")!;
+      const guard = script.indexOf("if mbCount > 5000 then");
+      expect(guard).toBeGreaterThan(-1);
+      expect(script.indexOf("set _msgs to messages of theMailbox")).toBeGreaterThan(guard);
+    });
+
+    it("names an oversized All Mail in skippedLargeMailboxes", () => {
+      h.router.fn = makeRouter({
+        ...gmail,
+        searchOutput:
+          `${GS}DIAG${GS}timedOut=true${GS}F${GS}` +
+          `skipped=[Gmail]/All Mail (44287)${GS}M${GS}${GS}F${GS}notSearched=`,
+      });
+
+      const { messages, diagnostics } = read(new AppleMailManager());
+
+      expect(messages).toEqual([]);
+      expect(diagnostics.partial).toBe(true);
+      expect(diagnostics.skippedLargeMailboxes).toEqual(["Account / [Gmail]/All Mail (44287)"]);
+      // The script builds that entry from the path and the count, and returns it.
+      const script = lastScript("set outputText to")!;
+      expect(script).toContain('set _skipped to "[Gmail]/All Mail (" & (mbCount as string) & ")');
+      expect(script).toContain('skipped=" & _skipped');
+    });
+
+    it("follows APPLE_MAIL_MAX_SEARCH_MAILBOX, and 0 turns the limit off", () => {
+      h.router.fn = makeRouter(gmail);
+      vi.stubEnv("APPLE_MAIL_MAX_SEARCH_MAILBOX", "200");
+      read(new AppleMailManager());
+      expect(lastScript("set outputText to")).toContain("if mbCount > 200 then");
+      vi.stubEnv("APPLE_MAIL_MAX_SEARCH_MAILBOX", "0");
+      read(new AppleMailManager());
+      expect(lastScript("set outputText to")).not.toContain("if mbCount >");
+    });
   });
-
-  it("a non-INBOX scope on a Gmail account still binds that mailbox directly", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.gmail.com" });
-    const mgr = new AppleMailManager();
-
-    mgr.listMessages("Sent Mail", "robert.b.sweet@gmail.com", 50);
-
-    const scan = lastScript("set outputText to");
-    expect(scan).toMatch(/if _mbcPath is "Sent Mail"/);
-  });
-});
-
-describe("INBOX routing when another provider also has All Mail", () => {
-  const mailboxNames = ["INBOX", "All Mail", "Sent", "Drafts", "Trash"];
-  const inboxRow = [
-    "42",
-    "Received self-test",
-    "test@example.com",
-    "2026-10-30-1-5-48",
-    "",
-    "false",
-    "false",
-    "-1",
-    "false",
-  ].join(FIELD_SEP);
 
   it.each([
-    { serverHost: "127.0.0.1", label: "Proton Bridge" },
-    { serverHost: "imap.example.com", label: "another IMAP provider" },
-    { serverHost: "imap.gmail.com.example.com", label: "a misleading host suffix" },
-    { serverHost: "", label: "an unavailable host" },
-  ])("keeps $label search and list scoped to INBOX", ({ serverHost }) => {
-    h.router.fn = makeRouter({ mailboxNames, serverHost, searchOutput: inboxRow });
+    { inboxCount: "3", source: "INBOX", other: "[Gmail]/All Mail" },
+    { inboxCount: "0", source: "[Gmail]/All Mail", other: "INBOX" },
+  ])("a move afterwards acts on the copy in $source", ({ inboxCount, source, other }) => {
+    h.router.fn = makeRouter({ ...gmail, inboxCount });
     const mgr = new AppleMailManager();
+    read(mgr);
 
-    const searched = mgr.searchMessages(undefined, "INBOX", "Proton", 50);
-    let scan = lastScript("set outputText to");
-    expect(scan).toMatch(/if _mbcPath is "INBOX"/);
-    expect(scan).not.toContain('"all mail"');
-    expect(searched.map(({ id, mailbox }) => ({ id, mailbox }))).toEqual([
-      { id: "42", mailbox: "INBOX" },
-    ]);
+    mgr.moveMessage("42", "Work", "Account");
 
-    const listed = mgr.listMessages("INBOX", "Proton", 50);
-    scan = lastScript("set outputText to");
-    expect(scan).toMatch(/if _mbcPath is "INBOX"/);
-    expect(scan).not.toContain('"all mail"');
-    expect(listed.map(({ id, mailbox }) => ({ id, mailbox }))).toEqual([
-      { id: "42", mailbox: "INBOX" },
-    ]);
-  });
-
-  it("keeps INBOX scope when the receiving-server query fails", () => {
-    h.router.fn = makeRouter({ mailboxNames, serverFailure: true, searchOutput: inboxRow });
-    const mgr = new AppleMailManager();
-
-    expect(mgr.searchMessages(undefined, "INBOX", "Proton", 50)[0].mailbox).toBe("INBOX");
-    expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
-    expect(mgr.listMessages("INBOX", "Proton", 50)[0].mailbox).toBe("INBOX");
-    expect(lastScript("set outputText to")).toMatch(/if _mbcPath is "INBOX"/);
-  });
-
-  it("preserves Gmail routing for a Google Mail receiving host", () => {
-    h.router.fn = makeRouter({ mailboxNames: GMAIL_MAILBOXES, serverHost: "imap.googlemail.com" });
-    const mgr = new AppleMailManager();
-
-    mgr.searchMessages(undefined, "INBOX", "Google", 50);
-    expect(lastScript("set outputText to")).toContain('"all mail"');
-    mgr.listMessages("INBOX", "Google", 50);
-    expect(lastScript("set outputText to")).toContain('"all mail"');
+    const move = lastScript("move msg to destMailbox");
+    expect(move).toBeDefined();
+    expect(move).toContain(`if _mPath is "${source}"`);
+    expect(move).not.toContain(`if _mPath is "${other}"`);
+    expect(move).not.toContain('if _mPath is "[Gmail]/Important"');
   });
 });
 

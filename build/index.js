@@ -105107,17 +105107,24 @@ function resolveAppleMailboxPath(mailbox, actualPaths, exactPathOnly = false) {
   }
   return mailbox;
 }
-var GMAIL_INBOX_MAILBOXES = ["All Mail", "Important"];
 var INBOX_SCOPE_NAMES = /* @__PURE__ */ new Set(["inbox"]);
 function isInboxScope(mailbox) {
   return INBOX_SCOPE_NAMES.has(mailbox.trim().toLowerCase());
 }
-function gmailReceivingMailboxes(mailboxNames, serverHost) {
+function gmailAllMailPath(mailboxNames, serverHost) {
   if (!isGmailHost(serverHost)) return null;
-  const lower = mailboxNames.map((n) => mailboxLeaf(n).toLowerCase());
-  if (!lower.includes("all mail")) return null;
-  const present = GMAIL_INBOX_MAILBOXES.filter((want) => lower.includes(want.toLowerCase()));
-  return present.length > 0 ? present : null;
+  const matches = mailboxNames.filter((n) => mailboxLeaf(n).toLowerCase() === "all mail");
+  return matches.find((n) => /^\[(gmail|google mail)\]\//i.test(n)) ?? matches[0] ?? null;
+}
+function skipOversizedFragment(scan, path3, threshold) {
+  if (threshold <= 0) return scan;
+  return `set mbCount to count of messages of theMailbox
+          if mbCount > ${threshold} then
+            set _timedOut to true
+            set _skipped to "${escapeForAppleScript(path3)} (" & (mbCount as string) & ")${DIAG_ITEM_SEP}"
+          else
+            ${scan}
+          end if`;
 }
 function appleScriptLowerNameList(names) {
   return "{" + names.map((n) => `"${escapeForAppleScript(n.toLowerCase())}"`).join(", ") + "}";
@@ -105891,14 +105898,35 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
     this.cache.mailboxNames.set(account, { data: names, expiry: now + this.CACHE_TTL_MS });
     return names;
   }
-  /** Gmail's inbox workaround requires a verified receiving server, not a folder name alone. */
-  gmailReceivingMailboxesForAccount(account) {
+  /**
+   * The mailbox an inbox-scoped list or search reads instead of INBOX, or null to
+   * read INBOX itself. Only an INBOX that holds 0 messages on a Gmail account has
+   * a stand-in: on some Mail releases that INBOX is an empty shell (#77, #99) and
+   * the received mail is only in "All Mail". When Mail does fill INBOX, that is
+   * the inbox, and a count that can't be read is not taken as empty.
+   */
+  emptyGmailInboxFallback(inbox, account) {
+    const allMail = this.gmailAllMailForAccount(account);
+    if (!allMail) return null;
+    const result = executeAppleScript(
+      buildAppLevelScript(`
+        try
+          return count of messages of mailbox "${escapeForAppleScript(inbox)}" of account "${escapeForAppleScript(account)}"
+        on error
+          return ""
+        end try
+      `)
+    );
+    return result.success && result.output.trim() === "0" ? allMail : null;
+  }
+  /** Gmail's "All Mail" path. Requires a verified receiving server, not a folder name alone. */
+  gmailAllMailForAccount(account) {
     if (isLocalStoreLabel(account)) return null;
     const mailboxNames = this.getCachedMailboxNames(account);
     if (!mailboxNames.some((name2) => mailboxLeaf(name2).toLowerCase() === "all mail")) return null;
     const cached2 = this.cache.mailboxNames.get(account);
     if (cached2?.receivingServerHost) {
-      return gmailReceivingMailboxes(mailboxNames, cached2.receivingServerHost);
+      return gmailAllMailPath(mailboxNames, cached2.receivingServerHost);
     }
     const safeAccount = escapeForAppleScript(account);
     const result = executeAppleScript(
@@ -105912,7 +105940,7 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
     );
     const host = result.success ? result.output.trim() : void 0;
     if (host && cached2) cached2.receivingServerHost = host;
-    return gmailReceivingMailboxes(mailboxNames, host);
+    return gmailAllMailPath(mailboxNames, host);
   }
   /**
    * Invalidate all caches. Call after operations that change
@@ -106430,44 +106458,22 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
     const scanThreshold = getMailboxScanThreshold();
     let searchCommand;
     let resultMailbox = mailbox || "INBOX";
-    let rowsIncludeMailbox = !mailbox;
+    const rowsIncludeMailbox = !mailbox;
     if (mailbox) {
-      const targetMailbox = this.resolveMailbox(mailbox, targetAccount);
+      const requestedMailbox = this.resolveMailbox(mailbox, targetAccount);
+      const inboxFallback = isInboxScope(mailbox) ? this.emptyGmailInboxFallback(requestedMailbox, targetAccount) : null;
+      const targetMailbox = inboxFallback ?? requestedMailbox;
       resultMailbox = targetMailbox;
-      const gmailInbox = isInboxScope(mailbox) ? this.gmailReceivingMailboxesForAccount(targetAccount) : null;
-      if (gmailInbox) {
-        rowsIncludeMailbox = true;
-        const nameList = appleScriptLowerNameList(gmailInbox);
-        searchCommand = `
+      const scan = buildMessageRowLoop({
+        collection: `messages of theMailbox ${searchCondition}`,
+        limit,
+        dateFilter,
+        withAttachments: true
+      });
+      searchCommand = `
       ${dateSetup}set outputText to ""
       set _timedOut to false
-      set _notSearched to ""
-      set _wantNames to ${nameList}
-      set msgCount to 0
-      set seenIds to {}
-      repeat with mb in ${mbIter}
-        if msgCount >= ${limit} then exit repeat
-        set mbName to ""
-        try
-          ${mailboxPathFragment("mb", "mbName")}
-        end try
-        ignoring case
-          if _wantNames contains (name of mb) then
-            try
-              ${buildMessageRowLoop({ collection: `messages of mb ${searchCondition}`, limit, dedup: true, dateFilter, withAttachments: true, trailing: ` & "${FIELD_SEP2}" & mbName` })}
-            on error _errMsg number _errNum
-              set _timedOut to true
-              set _notSearched to _notSearched & mbName & "${DIAG_ITEM_SEP}"
-            end try
-          end if
-        end ignoring
-      end repeat
-      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=${DIAG_FIELD_SEP}notSearched=" & _notSearched
-    `;
-      } else {
-        searchCommand = `
-      ${dateSetup}set outputText to ""
-      set _timedOut to false
+      set _skipped to ""
       set _notSearched to ""
       ${mailboxLookupFragment(mbIter, targetMailbox, "theMailbox", this.mailboxIndexHint(targetAccount, targetMailbox))}
       set msgCount to 0
@@ -106476,15 +106482,14 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
         set _notSearched to "${escapeForAppleScript(targetMailbox)}${DIAG_ITEM_SEP}"
       else
         try
-          ${buildMessageRowLoop({ collection: `messages of theMailbox ${searchCondition}`, limit, dateFilter, withAttachments: true })}
+          ${inboxFallback ? skipOversizedFragment(scan, targetMailbox, scanThreshold) : scan}
         on error _errMsg number _errNum
           set _timedOut to true
           set _notSearched to "${escapeForAppleScript(targetMailbox)}${DIAG_ITEM_SEP}"
         end try
       end if
-      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=${DIAG_FIELD_SEP}notSearched=" & _notSearched
+      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=" & _skipped & "${DIAG_FIELD_SEP}notSearched=" & _notSearched
     `;
-      }
     } else {
       const scanGuard = scanThreshold > 0 ? `mbCount > ${scanThreshold}` : "false";
       searchCommand = `
@@ -107241,45 +107246,22 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
     const mbIter = local ? "_mbs" : "mailboxes";
     let listCommand;
     let resultMailbox = mailbox || "INBOX";
-    let rowsIncludeMailbox = !mailbox;
+    const rowsIncludeMailbox = !mailbox;
     if (mailbox) {
-      const targetMailbox = this.resolveMailbox(mailbox, targetAccount);
+      const requestedMailbox = this.resolveMailbox(mailbox, targetAccount);
+      const inboxFallback = isInboxScope(mailbox) ? this.emptyGmailInboxFallback(requestedMailbox, targetAccount) : null;
+      const targetMailbox = inboxFallback ?? requestedMailbox;
       resultMailbox = targetMailbox;
-      const gmailInbox = isInboxScope(mailbox) ? this.gmailReceivingMailboxesForAccount(targetAccount) : null;
-      if (gmailInbox) {
-        rowsIncludeMailbox = true;
-        const nameList = appleScriptLowerNameList(gmailInbox);
-        listCommand = `
+      const scan = buildMessageRowLoop({
+        collection: `messages of theMailbox ${fromFilter}`,
+        limit,
+        offset,
+        withAttachments: true
+      });
+      listCommand = `
       set outputText to ""
       set _timedOut to false
-      set _notSearched to ""
-      set _wantNames to ${nameList}
-      set msgCount to 0
-      set skipped to 0
-      set seenIds to {}
-      repeat with mb in ${mbIter}
-        if msgCount >= ${limit} then exit repeat
-        set mbName to ""
-        try
-          ${mailboxPathFragment("mb", "mbName")}
-        end try
-        ignoring case
-          if _wantNames contains (name of mb) then
-            try
-              ${buildMessageRowLoop({ collection: `messages of mb ${fromFilter}`, limit, offset, dedup: true, withAttachments: true, trailing: ` & "${FIELD_SEP2}" & mbName` })}
-            on error _errMsg number _errNum
-              set _timedOut to true
-              set _notSearched to _notSearched & mbName & "${DIAG_ITEM_SEP}"
-            end try
-          end if
-        end ignoring
-      end repeat
-      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=${DIAG_FIELD_SEP}notSearched=" & _notSearched
-    `;
-      } else {
-        listCommand = `
-      set outputText to ""
-      set _timedOut to false
+      set _skipped to ""
       set _notSearched to ""
       ${mailboxLookupFragment(mbIter, targetMailbox, "theMailbox", this.mailboxIndexHint(targetAccount, targetMailbox))}
       set msgCount to 0
@@ -107289,15 +107271,14 @@ ${indent}end try${this.sanitizeFragment("_uacct", indent)}${this.sanitizeFragmen
         set _notSearched to "${escapeForAppleScript(targetMailbox)}${DIAG_ITEM_SEP}"
       else
         try
-          ${buildMessageRowLoop({ collection: `messages of theMailbox ${fromFilter}`, limit, offset, withAttachments: true })}
+          ${inboxFallback ? skipOversizedFragment(scan, targetMailbox, scanThreshold) : scan}
         on error _errMsg number _errNum
           set _timedOut to true
           set _notSearched to "${escapeForAppleScript(targetMailbox)}${DIAG_ITEM_SEP}"
         end try
       end if
-      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=${DIAG_FIELD_SEP}notSearched=" & _notSearched
+      return outputText & "${DIAG_MARKER}timedOut=" & (_timedOut as string) & "${DIAG_FIELD_SEP}skipped=" & _skipped & "${DIAG_FIELD_SEP}notSearched=" & _notSearched
     `;
-      }
     } else {
       const scanGuard = scanThreshold > 0 ? `mbCount > ${scanThreshold}` : "false";
       listCommand = `
@@ -109982,8 +109963,8 @@ ${ruleFlushFragment()}
    *
    * Counts messages in each account's receiving mailbox for performance
    * (scanning all mailboxes is too slow for large accounts): the literal
-   * "INBOX" for ordinary accounts, or the "All Mail" superset for Gmail-style
-   * accounts whose literal "INBOX" is an empty virtual shell (BUG A2).
+   * "INBOX" for ordinary accounts, or the "All Mail" superset for Gmail accounts,
+   * whose literal "INBOX" can be an empty virtual shell (BUG A2).
    *
    * @returns Counts of messages received in last 24h, 7d, and 30d
    */
@@ -110339,7 +110320,9 @@ function messageSummary(m) {
   };
 }
 function formatMessageLines(messages, opts) {
-  const located = !(opts.mailbox && opts.account) || spansLocations(messages);
+  const isInbox = (name2) => name2?.trim().toLowerCase() === "inbox";
+  const notFromInbox = isInbox(opts.mailbox) && messages.some((m) => !isInbox(m.mailbox));
+  const located = !(opts.mailbox && opts.account) || spansLocations(messages) || notFromInbox;
   return messages.map(
     (m) => `  - ID: ${m.id} | ${m.dateReceived.toLocaleDateString()} | ${m.subject} (from: ${m.sender})` + (opts.readState ? ` [${m.isRead ? "read" : "unread"}]` : "") + (located ? locationSuffix(m.mailbox, m.account) : "")
   ).join("\n");
