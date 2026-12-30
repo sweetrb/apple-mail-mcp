@@ -1,8 +1,11 @@
 ## [Unreleased]
 
 ## [2.20.82] - 2026-12-30
+### Security
+- `nodemailer` 10.6.7 -> 10.6.11 (bundled): recipient strings that could be delivered to a different domain than the one they appear to name now name no mailbox, so the send fails instead (including GHSA-ppgq-hq5v-jvjg). An unquoted second `@` (`a@b.com@c.com`) is now refused rather than quoted at the last `@`.
+
 ### Changed
-- Dependency bump via Dependabot; committed bundle rebuilt. (automated)
+- `@modelcontextprotocol/sdk` 1.32.2 -> 1.32.3 (bundled): protocol validation stops after 10 issues, so error messages for malformed requests are shorter.
 
 ## [2.20.81] - 2026-12-23
 
